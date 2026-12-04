@@ -92,12 +92,13 @@ public actor VariableManager {
         // 3. Apply diff comparison per namespace (`local:` vs `watch:`) cleanly without key collisions
         var changedIDs: Set<String> = []
         var nextValues: [String: String] = [:]
+        let priorValues = previousValuesByScopeKey
 
         func markDiffs(_ nodes: inout [VariableNode], prefix: String) {
             for i in nodes.indices {
                 let nodeKey = "\(prefix):\(nodes[i].name)"
                 nextValues[nodeKey] = nodes[i].value
-                let changed = isSameScope && previousValuesByScopeKey[nodeKey] != nil && previousValuesByScopeKey[nodeKey] != nodes[i].value
+                let changed = isSameScope && priorValues[nodeKey] != nil && priorValues[nodeKey] != nodes[i].value
                 nodes[i].isChanged = changed
                 if changed {
                     changedIDs.insert(nodes[i].id)

@@ -168,11 +168,11 @@ public actor SourceResolver {
         _ location: SourceLocation,
         using driver: (any DebuggerDriver)?
     ) async -> Snapshot {
-        let pathKey = location.bestPath
+        let pathKey = location.fullPath
         let doc = await resolveDocument(
             fullPath: pathKey,
             relativeFile: location.file,
-            preferredTitle: location.fileName,
+            preferredTitle: (location.file as NSString).lastPathComponent,
             driver: driver
         )
 
@@ -255,7 +255,7 @@ public actor SourceResolver {
         let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return snapshot() }
 
-        let targetFile = filePath ?? activeLocation?.bestPath ?? ""
+        let targetFile = filePath ?? activeLocation?.fullPath ?? ""
         let targetLine = line ?? activeLocation?.line ?? 1
 
         if let res = try? await driver.evaluateExpression(trimmed, threadID: threadID, frameIndex: frameIndex) {

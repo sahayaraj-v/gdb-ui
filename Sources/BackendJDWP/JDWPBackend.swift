@@ -952,7 +952,7 @@ public actor JDWPBackend: DebuggerDriver {
             scopeID: methodID,
             methodName: functionName,
             sourceFile: sourceFile,
-            rawBytes: bytes,
+            rawBytes: [UInt8](bytes),
             lineByBCI: lineByBCI
         )
     }

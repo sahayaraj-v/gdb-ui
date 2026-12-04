@@ -38,7 +38,17 @@ final class DebuggerAdapterTests: XCTestCase {
         XCTAssertEqual(decodedEnv.sequence, 42)
         XCTAssertEqual(decodedEnv.epoch, 3)
         XCTAssertEqual(decodedEnv.version, UIAdapterEnvelope.currentVersion)
-        XCTAssertEqual(decodedEnv.event, .wireTraceBatch([trace]))
+        // ISO-8601 wire dates carry whole-second precision, so compare fields rather than raw `Date` equality.
+        guard case .wireTraceBatch(let decodedTraces) = decodedEnv.event, let decodedTrace = decodedTraces.first else {
+            return XCTFail("Expected wireTraceBatch envelope, got \(decodedEnv.event)")
+        }
+        XCTAssertEqual(decodedTraces.count, 1)
+        XCTAssertEqual(decodedTrace.id, trace.id)
+        XCTAssertEqual(decodedTrace.wireProtocol, trace.wireProtocol)
+        XCTAssertEqual(decodedTrace.direction, trace.direction)
+        XCTAssertEqual(decodedTrace.summary, trace.summary)
+        XCTAssertEqual(decodedTrace.rawPayload, trace.rawPayload)
+        XCTAssertEqual(decodedTrace.timestamp.timeIntervalSince1970, trace.timestamp.timeIntervalSince1970, accuracy: 1.0)
     }
 
     // MARK: - 2. CodeLocation & LocationNavigationHistory

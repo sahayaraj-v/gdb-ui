@@ -58,7 +58,7 @@ final class BackendJDWPTests: XCTestCase {
         // 6: goto 0x0a        (0xa7, +4 -> 6+4 = 10)
         // 9: iconst_1         (0x04)
         // 10: ireturn         (0xac)
-        let bytes = Data([
+        let bytes: [UInt8] = [
             0x03,
             0x3c,
             0x1a,
@@ -66,10 +66,10 @@ final class BackendJDWPTests: XCTestCase {
             0xa7, 0x00, 0x04,
             0x04,
             0xac
-        ])
+        ]
         let decoded = JVMBytecodeDecoder.decode(
             bytes: bytes,
-            functionName: "com.example.Main.check",
+            methodName: "com.example.Main.check",
             sourceFile: "Main.java",
             lineByBCI: [0: 10, 2: 11, 9: 13]
         )
@@ -81,12 +81,12 @@ final class BackendJDWPTests: XCTestCase {
 
         XCTAssertEqual(decoded[3].address, Address(3))
         XCTAssertEqual(decoded[3].mnemonic, "ifeq")
-        XCTAssertEqual(decoded[3].operands, "0x9")
+        XCTAssertEqual(decoded[3].operands, "0x0009")
         XCTAssertEqual(decoded[3].sourceLine, 11)
 
         XCTAssertEqual(decoded[4].address, Address(6))
         XCTAssertEqual(decoded[4].mnemonic, "goto")
-        XCTAssertEqual(decoded[4].operands, "0xa")
+        XCTAssertEqual(decoded[4].operands, "0x000a")
 
         XCTAssertEqual(decoded[5].address, Address(9))
         XCTAssertEqual(decoded[5].sourceLine, 13)
@@ -107,18 +107,20 @@ final class BackendJDWPTests: XCTestCase {
     func testDescriptorDefaults() {
         let desc = JDWPBackend.descriptor
         XCTAssertEqual(desc.id, "jdwp")
-        XCTAssertEqual(desc.iconSystemName, "cup.and.saucer")
-        XCTAssertEqual(desc.connectionForm, .jdwpRemote)
-        XCTAssertEqual(desc.defaultConfig.port, 5005)
-        XCTAssertEqual(desc.defaultConfig.architecture, .jvm)
-        XCTAssertFalse(desc.usesNativeBinarySourceRoots)
-        XCTAssertFalse(desc.capabilities.contains(.hardwareBreakpoints))
-        XCTAssertFalse(desc.capabilities.contains(.monitorCommands))
-        XCTAssertFalse(desc.capabilities.contains(.registers))
-        XCTAssertFalse(desc.capabilities.contains(.memoryRead))
-        XCTAssertTrue(desc.capabilities.contains(.mixedDisassembly))
-        XCTAssertTrue(desc.capabilities.contains(.rawConsole))
-        XCTAssertTrue(desc.capabilities.contains(.addressBreakpoints))
+        XCTAssertEqual(desc.profile.iconSystemName, "cup.and.saucer")
+        XCTAssertEqual(desc.profile.defaultTransport, .remoteTCP)
+        let portField = desc.profile.fields.first { $0.id == AdapterDriverProfile.FieldKey.port }
+        XCTAssertEqual(portField?.defaultValue, .int(5005))
+        let caps = desc.capabilities
+        XCTAssertFalse(caps.supportsHardwareBreakpoints)
+        XCTAssertNil(caps.secondaryConsole)
+        XCTAssertFalse(caps.supportsRegisters)
+        XCTAssertFalse(caps.supportsReadMemory)
+        XCTAssertTrue(caps.supportsDisassembly)
+        XCTAssertTrue(caps.usesBytecodeAddressing)
+        XCTAssertTrue(caps.prefersSourceFilesBrowser)
+        XCTAssertTrue(caps.supportsClassPrepareEvents)
+        XCTAssertEqual(caps.breakpointModel, .bytecodeLocation)
     }
 
     func testProtocolDescriberForRequestReplyAndEvent() {

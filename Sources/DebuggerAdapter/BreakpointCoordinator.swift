@@ -369,6 +369,15 @@ public actor BreakpointCoordinator {
         return entries
     }
 
+    /// Recognises driver error text signalling that the target class has not been loaded/prepared yet
+    /// (e.g. "Class not loaded", "Class not yet loaded", "class not prepared").
+    static func isClassNotLoadedMessage(_ msg: String) -> Bool {
+        let lower = msg.lowercased()
+        return lower.contains("not loaded")
+            || lower.contains("not yet loaded")
+            || lower.contains("prepared")
+    }
+
     private func addBytecode(
         _ spec: BreakpointSpec,
         caps: DriverCapabilities,
@@ -389,7 +398,7 @@ public actor BreakpointCoordinator {
             return entries
         } catch let error as BackendError {
             if case .commandFailed(_, let msg) = error,
-               msg.localizedCaseInsensitiveContains("not loaded") || msg.localizedCaseInsensitiveContains("prepared") {
+               Self.isClassNotLoadedMessage(msg) {
                 let pid = "pending-\(nextClientID)"
                 nextClientID += 1
                 pendingClassWatchSpecs[pid] = spec
