@@ -408,17 +408,41 @@ public actor JDWPBackend: DebuggerBackend {
             bp.resolvedAddress = Address(resolved.codeIndex)
             bp.resolvedLocation = SourceLocation(file: filePart, fullPath: filePart, line: line)
         } else {
-            // Class not loaded yet: install a deferred CLASS_PREPARE request
-            let stem = ((filePart as NSString).lastPathComponent as NSString).deletingPathExtension
-            var w = JDWPWriter()
-            w.writeByte(8) // CLASS_PREPARE
-            w.writeByte(2) // SUSPEND_ALL
-            w.writeInt32(1)
-            w.writeByte(5) // ClassMatch
-            w.writeString("*\(stem)*")
-            if let rep = try? await sendChecked(set: 15, command: 1, payload: w.data) {
-                var r = JDWPReader(rep.payload)
-                bp.classPrepareRequestID = try? r.readInt32()
+            // Class not loaded yet: install a deferred CLASS_PREPARE request.
+            // Note: JDWP pattern matching only supports prefix (`foo*`), suffix (`*foo`), or exact matches — never `*foo*`.
+            let targetBase = (filePart as NSString).lastPathComponent
+            let stem = (targetBase as NSString).deletingPathExtension
+
+            // Reuse existing pending CLASS_PREPARE request if another breakpoint already watches this class/file
+            if let existingPrepID = managedBreakpoints.first(where: {
+                $0.classPrepareRequestID != nil && (($0.fileQuery as NSString).lastPathComponent == targetBase)
+            })?.classPrepareRequestID {
+                bp.classPrepareRequestID = existingPrepID
+            } else {
+                // Prefer SourceNameMatch (modKind = 12) so inner/package/secondary classes in the file also match
+                var snW = JDWPWriter()
+                snW.writeByte(8) // CLASS_PREPARE
+                snW.writeByte(2) // SUSPEND_ALL
+                snW.writeInt32(1)
+                snW.writeByte(12) // SourceNameMatch
+                snW.writeString("*\(targetBase)")
+                let snReply = try? await transport.sendCommand(set: 15, command: 1, payload: snW.data)
+                if let snReply, snReply.errorCode == 0 {
+                    var r = JDWPReader(snReply.payload)
+                    bp.classPrepareRequestID = try? r.readInt32()
+                } else {
+                    // Fallback to ClassMatch (modKind = 5) with suffix wildcard (`*ClassName`)
+                    var cmW = JDWPWriter()
+                    cmW.writeByte(8) // CLASS_PREPARE
+                    cmW.writeByte(2) // SUSPEND_ALL
+                    cmW.writeInt32(1)
+                    cmW.writeByte(5) // ClassMatch
+                    cmW.writeString("*\(stem)")
+                    if let rep = try? await sendChecked(set: 15, command: 1, payload: cmW.data) {
+                        var r = JDWPReader(rep.payload)
+                        bp.classPrepareRequestID = try? r.readInt32()
+                    }
+                }
             }
             bp.resolvedLocation = SourceLocation(file: filePart, fullPath: filePart, line: line)
         }
@@ -519,7 +543,7 @@ public actor JDWPBackend: DebuggerBackend {
             let sig = try reader.readString()
             _ = try reader.readInt32() // status
             classSignatureCache[classID] = sig
-            if sig.contains("/\(targetStem);") || sig.contains("/\(targetStem)$") || sig == "L\(targetStem);" {
+            if sig.contains("/\(targetStem);") || sig.contains("/\(targetStem)$") || sig == "L\(targetStem);" || sig.hasPrefix("L\(targetStem)$") {
                 candidates.append((typeTag, classID, sig))
             }
         }
@@ -1166,9 +1190,12 @@ public actor JDWPBackend: DebuggerBackend {
         // Event.Composite (CmdSet 64, Cmd 100)
         guard packet.commandSet == 64, packet.command == 100 else { return }
         var reader = JDWPReader(packet.payload)
-        guard let _ = try? reader.readByte(), // suspendPolicy
+        guard let suspendPolicy = try? reader.readByte(),
               let eventCount = try? reader.readInt32()
         else { return }
+
+        var didStopForUser = false
+        var shouldResumeAfterComposite = false
 
         for _ in 0..<Int(eventCount) {
             guard let kind = try? reader.readByte() else { break }
@@ -1180,7 +1207,7 @@ public actor JDWPBackend: DebuggerBackend {
                       let classID = try? reader.readID(size: idSizes.referenceTypeIDSize),
                       let methodID = try? reader.readID(size: idSizes.methodIDSize),
                       let codeIndex = try? reader.readUInt64()
-                else { break }
+                else { return }
 
                 currentThreadID = tid
                 if kind == 1 { activeStepRequestID = nil }
@@ -1200,14 +1227,14 @@ public actor JDWPBackend: DebuggerBackend {
                 if let cond = matchedCondition, !cond.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     _ = try? await fetchStackFrames(threadID: String(tid), range: 0..<8)
                     if !(await evaluateCondition(cond)) {
-                        _ = try? await transport.sendCommand(set: 1, command: 9) // Resume
+                        shouldResumeAfterComposite = true
                         continue
                     }
                 }
 
                 if let logMsg = matchedLogMessage, !logMsg.isEmpty {
                     eventContinuation.yield(.consoleOutput(.target, "[logpoint #\(bpID ?? "?")] \(logMsg)\n"))
-                    _ = try? await transport.sendCommand(set: 1, command: 9) // Resume
+                    shouldResumeAfterComposite = true
                     continue
                 }
 
@@ -1220,6 +1247,7 @@ public actor JDWPBackend: DebuggerBackend {
                 }
                 let loc = (relPath != nil && line != nil) ? SourceLocation(file: relPath!, fullPath: relPath!, line: line!) : nil
 
+                didStopForUser = true
                 eventContinuation.yield(.stopped(StopInfo(
                     reason: kind == 2 ? .breakpointHit : .endSteppingRange,
                     address: Address(codeIndex),
@@ -1228,24 +1256,30 @@ public actor JDWPBackend: DebuggerBackend {
                     breakpointID: bpID
                 )))
 
-            case 8: // CLASS_PREPARE (resolve deferred breakpoints & resume)
+            case 8: // CLASS_PREPARE (resolve deferred breakpoints & resume after loop)
                 guard let reqID = try? reader.readInt32(),
                       let _ = try? reader.readID(size: idSizes.objectIDSize), // thread
                       let typeTag = try? reader.readByte(),
                       let classID = try? reader.readID(size: idSizes.referenceTypeIDSize),
                       let sig = try? reader.readString(),
                       let _ = try? reader.readInt32() // status
-                else { break }
+                else { return }
                 classSignatureCache[classID] = sig
 
                 var didBindAny = false
                 let preparedSrcFile = await fetchSourceFileName(classID: classID)
-                for idx in managedBreakpoints.indices where managedBreakpoints[idx].classPrepareRequestID == reqID {
+                var prepIDsToClear = Set<Int32>()
+
+                for idx in managedBreakpoints.indices where managedBreakpoints[idx].jdwpRequestID == nil {
                     let bp = managedBreakpoints[idx]
                     let targetBase = (bp.fileQuery as NSString).lastPathComponent
+                    let matchesReq = (bp.classPrepareRequestID == reqID)
+                    let matchesFile = (preparedSrcFile != nil && preparedSrcFile == targetBase)
+                    guard matchesReq || matchesFile else { continue }
                     if let preparedSrcFile, preparedSrcFile != targetBase {
                         continue
                     }
+
                     let methods = await fetchMethods(classID: classID)
                     for m in methods {
                         if let table = await fetchLineTable(classID: classID, methodID: m.id),
@@ -1260,20 +1294,31 @@ public actor JDWPBackend: DebuggerBackend {
                             managedBreakpoints[idx].resolvedAddress = Address(hit.codeIndex)
                             if let prepID = managedBreakpoints[idx].classPrepareRequestID {
                                 managedBreakpoints[idx].classPrepareRequestID = nil
-                                var clearW = JDWPWriter()
-                                clearW.writeByte(8) // CLASS_PREPARE
-                                clearW.writeInt32(prepID)
-                                _ = try? await transport.sendCommand(set: 15, command: 2, payload: clearW.data)
+                                prepIDsToClear.insert(prepID)
                             }
                             didBindAny = true
                             break
                         }
                     }
                 }
+
+                // Only clear a CLASS_PREPARE request if no unresolved breakpoints still depend on it
+                for prepID in prepIDsToClear {
+                    let stillNeeded = managedBreakpoints.contains { $0.classPrepareRequestID == prepID }
+                    if !stillNeeded {
+                        var clearW = JDWPWriter()
+                        clearW.writeByte(8) // CLASS_PREPARE
+                        clearW.writeInt32(prepID)
+                        _ = try? await transport.sendCommand(set: 15, command: 2, payload: clearW.data)
+                    }
+                }
+
                 if didBindAny {
                     eventContinuation.yield(.breakpointsChanged(managedBreakpoints.map(toPublicBreakpoint)))
                 }
-                _ = try? await transport.sendCommand(set: 1, command: 9) // Resume after deferred BP bind
+                if suspendPolicy != 0 {
+                    shouldResumeAfterComposite = true
+                }
 
             case 90: // VM_START
                 guard let _ = try? reader.readInt32(), // requestID
@@ -1284,7 +1329,7 @@ public actor JDWPBackend: DebuggerBackend {
                 }
 
             case 99: // VM_DEATH
-                guard let _ = try? reader.readInt32() else { break }
+                guard let _ = try? reader.readInt32() else { return }
                 hasExited = true
                 eventContinuation.yield(.consoleOutput(.log, "[JVM exited]\n"))
                 eventContinuation.yield(.stopped(StopInfo(reason: .exited)))
@@ -1293,6 +1338,10 @@ public actor JDWPBackend: DebuggerBackend {
                 // Unknown variable-length event payload cannot be skipped safely; stop parsing this composite packet.
                 return
             }
+        }
+
+        if shouldResumeAfterComposite && !didStopForUser && !hasExited {
+            _ = try? await transport.sendCommand(set: 1, command: 9) // VirtualMachine.Resume
         }
     }
 
