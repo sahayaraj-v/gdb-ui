@@ -5,6 +5,7 @@ import DebuggerUI
 import BackendMock
 import BackendGDBMI3
 import BackendLLDB
+import BackendJDWP
 
 @main
 struct GDBUIApp: App {
@@ -27,6 +28,7 @@ struct GDBUIApp: App {
         let registry = BackendRegistry()
         registry.register(GDBMI3Backend.descriptor)
         registry.register(LLDBBackend.descriptor)
+        registry.register(JDWPBackend.descriptor)
         registry.register(MockBackend.descriptor)
 
         let debugStore = DebugStore(registry: registry)

@@ -1,0 +1,116 @@
+import XCTest
+import DebuggerCore
+@testable import BackendJDWP
+
+final class BackendJDWPTests: XCTestCase {
+
+    func testWriterReaderRoundTrip() throws {
+        var writer = JDWPWriter()
+        writer.writeByte(0x7F)
+        writer.writeInt16(-42)
+        writer.writeUInt16(0xCAFE)
+        writer.writeInt32(-123456)
+        writer.writeUInt32(0xDEAD_BEEF)
+        writer.writeUInt64(0x0123_4567_89AB_CDEF)
+        writer.writeID(0x0011_2233, size: 4)
+        writer.writeID(0x1122_3344_5566_7788, size: 8)
+        writer.writeString("Lcom/example/Main;")
+
+        var reader = JDWPReader(writer.data)
+        XCTAssertEqual(try reader.readByte(), 0x7F)
+        XCTAssertEqual(try reader.readInt16(), -42)
+        XCTAssertEqual(try reader.readUInt16(), 0xCAFE)
+        XCTAssertEqual(try reader.readInt32(), -123456)
+        XCTAssertEqual(try reader.readUInt32(), 0xDEAD_BEEF)
+        XCTAssertEqual(try reader.readUInt64(), 0x0123_4567_89AB_CDEF)
+        XCTAssertEqual(try reader.readID(size: 4), 0x0011_2233)
+        XCTAssertEqual(try reader.readID(size: 8), 0x1122_3344_5566_7788)
+        XCTAssertEqual(try reader.readString(), "Lcom/example/Main;")
+        XCTAssertEqual(reader.remaining, 0)
+    }
+
+    func testCommandAndReplyPacketRoundTrip() throws {
+        var payload = JDWPWriter()
+        payload.writeString("Ljava/lang/String;")
+        let cmd = JDWPPacket(id: 7, commandSet: 1, command: 2, payload: payload.data)
+        let encoded = cmd.encode()
+        let decoded = try JDWPPacket.decode(from: encoded)
+
+        XCTAssertEqual(decoded, cmd)
+        XCTAssertFalse(decoded.isReply)
+        XCTAssertEqual(decoded.id, 7)
+        XCTAssertEqual(decoded.commandSet, 1)
+        XCTAssertEqual(decoded.command, 2)
+
+        let reply = JDWPPacket(id: 7, errorCode: 20, payload: Data([0x01, 0x02]))
+        let decodedReply = try JDWPPacket.decode(from: reply.encode())
+        XCTAssertEqual(decodedReply, reply)
+        XCTAssertTrue(decodedReply.isReply)
+        XCTAssertEqual(decodedReply.errorCode, 20)
+        XCTAssertEqual(decodedReply.payload, Data([0x01, 0x02]))
+    }
+
+    func testJVMBytecodeDecoderAndBranchAnalyzer() {
+        // 0: iconst_0         (0x03)
+        // 1: istore_1         (0x3c)
+        // 2: iload_0          (0x1a)
+        // 3: ifeq 0x09        (0x99, +6 -> 3+6 = 9)
+        // 6: goto 0x0a        (0xa7, +4 -> 6+4 = 10)
+        // 9: iconst_1         (0x04)
+        // 10: ireturn         (0xac)
+        let bytes = Data([
+            0x03,
+            0x3c,
+            0x1a,
+            0x99, 0x00, 0x06,
+            0xa7, 0x00, 0x04,
+            0x04,
+            0xac
+        ])
+        let decoded = JVMBytecodeDecoder.decode(
+            bytes: bytes,
+            functionName: "com.example.Main.check",
+            sourceFile: "Main.java",
+            lineByBCI: [0: 10, 2: 11, 9: 13]
+        )
+
+        XCTAssertEqual(decoded.count, 7)
+        XCTAssertEqual(decoded[0].address, Address(0))
+        XCTAssertEqual(decoded[0].mnemonic, "iconst_0")
+        XCTAssertEqual(decoded[0].sourceLine, 10)
+
+        XCTAssertEqual(decoded[3].address, Address(3))
+        XCTAssertEqual(decoded[3].mnemonic, "ifeq")
+        XCTAssertEqual(decoded[3].operands, "0x9")
+        XCTAssertEqual(decoded[3].sourceLine, 11)
+
+        XCTAssertEqual(decoded[4].address, Address(6))
+        XCTAssertEqual(decoded[4].mnemonic, "goto")
+        XCTAssertEqual(decoded[4].operands, "0xa")
+
+        XCTAssertEqual(decoded[5].address, Address(9))
+        XCTAssertEqual(decoded[5].sourceLine, 13)
+        XCTAssertEqual(decoded[6].mnemonic, "ireturn")
+
+        let items = decoded.map { DisassemblyItem(kind: .instruction($0)) }
+        let arrows = BranchAnalyzer.analyze(
+            items: items,
+            architecture: .jvm,
+            activePC: Address(3),
+            registers: []
+        )
+        XCTAssertEqual(arrows.count, 2)
+        XCTAssertTrue(arrows.contains { $0.sourceAddress == Address(3) && $0.targetAddress == Address(9) && $0.kind == .conditional })
+        XCTAssertTrue(arrows.contains { $0.sourceAddress == Address(6) && $0.targetAddress == Address(10) && $0.kind == .unconditional })
+    }
+
+    func testDescriptorDefaults() {
+        let desc = JDWPBackend.descriptor
+        XCTAssertEqual(desc.id, "jdwp")
+        XCTAssertEqual(desc.iconSystemName, "cup.and.saucer")
+        XCTAssertFalse(desc.capabilities.contains(.hardwareBreakpoints))
+        XCTAssertFalse(desc.capabilities.contains(.monitorCommands))
+        XCTAssertTrue(desc.capabilities.contains(.mixedDisassembly))
+        XCTAssertTrue(desc.capabilities.contains(.rawConsole))
+    }
+}

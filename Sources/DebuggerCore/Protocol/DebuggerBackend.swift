@@ -100,6 +100,7 @@ public struct BackendDescriptor: Identifiable, Sendable {
     public let id: String
     public let displayName: String
     public let subtitle: String
+    public let iconSystemName: String
     public let capabilities: BackendCapabilities
     public let factory: @Sendable () -> any DebuggerBackend
 
@@ -107,12 +108,24 @@ public struct BackendDescriptor: Identifiable, Sendable {
         id: String,
         displayName: String,
         subtitle: String,
+        iconSystemName: String? = nil,
         capabilities: BackendCapabilities,
         factory: @escaping @Sendable () -> any DebuggerBackend
     ) {
         self.id = id
         self.displayName = displayName
         self.subtitle = subtitle
+        if let iconSystemName {
+            self.iconSystemName = iconSystemName
+        } else if id == "mock" {
+            self.iconSystemName = "testtube.2"
+        } else if id == "lldb-dap" {
+            self.iconSystemName = "apple.terminal"
+        } else if id == "jdwp" {
+            self.iconSystemName = "cup.and.saucer"
+        } else {
+            self.iconSystemName = "network"
+        }
         self.capabilities = capabilities
         self.factory = factory
     }

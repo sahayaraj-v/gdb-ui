@@ -49,6 +49,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
     case x86_16 = "i8086"
     case riscv64 = "riscv:rv64"
     case arm32 = "arm"
+    case jvm = "jvm"
     case unknown = "unknown"
 
     public var id: String { rawValue }
@@ -61,6 +62,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
         case .x86_16: return "x86-16 (Real)"
         case .riscv64: return "RISC-V 64"
         case .arm32: return "ARM32"
+        case .jvm: return "JVM Bytecode"
         case .unknown: return "Auto"
         }
     }
@@ -69,7 +71,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
         switch self {
         case .aarch64, .x86_64, .riscv64, .unknown: return 8
         case .x86_32, .arm32: return 4
-        case .x86_16: return 2
+        case .x86_16, .jvm: return 2
         }
     }
 
@@ -83,6 +85,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
         case .x86_64: return "rip"
         case .x86_32: return "eip"
         case .x86_16: return "ip"
+        case .jvm: return "bci"
         case .unknown: return "pc"
         }
     }
@@ -92,7 +95,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
         case .aarch64, .riscv64, .arm32: return "sp"
         case .x86_64: return "rsp"
         case .x86_32: return "esp"
-        case .x86_16: return "sp"
+        case .x86_16, .jvm: return "sp"
         case .unknown: return "sp"
         }
     }
@@ -105,6 +108,7 @@ public enum TargetArchitecture: String, CaseIterable, Codable, Sendable, Identif
         if lower.contains("i386") { return .x86_32 }
         if lower.contains("riscv") { return .riscv64 }
         if lower.contains("arm") { return .arm32 }
+        if lower.contains("jvm") || lower.contains("java") { return .jvm }
         return .unknown
     }
 }

@@ -183,19 +183,44 @@ public struct SessionInfo: Sendable, Equatable {
     public let architecture: TargetArchitecture
     public let initialPC: Address?
     public let isRemote: Bool
+    public let consolePrompt: String
+    public let consoleTitle: String
+    public let prefersSourceFirst: Bool
 
     public init(
         backendID: String,
         targetTitle: String,
         architecture: TargetArchitecture,
         initialPC: Address?,
-        isRemote: Bool
+        isRemote: Bool,
+        consolePrompt: String? = nil,
+        consoleTitle: String? = nil,
+        prefersSourceFirst: Bool = false
     ) {
         self.backendID = backendID
         self.targetTitle = targetTitle
         self.architecture = architecture
         self.initialPC = initialPC
         self.isRemote = isRemote
+        if let consolePrompt {
+            self.consolePrompt = consolePrompt
+        } else if backendID == "lldb-dap" {
+            self.consolePrompt = "(lldb)"
+        } else if backendID == "jdwp" {
+            self.consolePrompt = "(jdwp)"
+        } else {
+            self.consolePrompt = "(gdb)"
+        }
+        if let consoleTitle {
+            self.consoleTitle = consoleTitle
+        } else if backendID == "lldb-dap" {
+            self.consoleTitle = "LLDB Console"
+        } else if backendID == "jdwp" {
+            self.consoleTitle = "JDWP Console"
+        } else {
+            self.consoleTitle = "GDB Console"
+        }
+        self.prefersSourceFirst = prefersSourceFirst
     }
 }
 

@@ -24,7 +24,7 @@ struct LaunchArguments {
     Usage: GDBUIApp [options]
 
     Backend Selection (auto-connects when --backend is provided; otherwise opens the connection window):
-      -b, --backend <id>         Backend to connect with: gdb-mi3 (or gdb), lldb-dap (or lldb), mock
+      -b, --backend <id>         Backend to connect with: gdb-mi3 (or gdb), lldb-dap (or lldb), jdwp (or java), mock
 
     LLDB (macOS Mach-O / arm64) Options:
       -e, --exec, --program <p>  Path to local Mach-O executable (e.g. ./hello)
@@ -32,6 +32,12 @@ struct LaunchArguments {
           --lldb <path>          Path to lldb-dap binary
           --stop-on-entry        Pause immediately on process entry (default)
           --no-stop-on-entry     Run immediately without pausing on entry
+
+    JDWP (Java / JVM) Options:
+          --host <host>          JVM host (default: 127.0.0.1)
+          --port <port>          JDWP port (default: 5005)
+          --target <host:port>   Shorthand for --host and --port
+          --cwd <dir>            Java source root directory
 
     GDB/MI3 Options:
           --gdb <path>           Path to GDB binary (e.g. /opt/homebrew/bin/x86_64-elf-gdb)
@@ -41,7 +47,7 @@ struct LaunchArguments {
           --ssh <user@host>      Use SSH remote GDB transport
       -s, --symbols, --elf <p>   Path to ELF symbol file
           --offset <hex>         Optional symbol text load offset (e.g. 0xffffffff80000000)
-          --arch <arch>          Target architecture: aarch64, x86_64, x86_32, x86_16, riscv64, arm32, auto
+          --arch <arch>          Target architecture: aarch64, x86_64, x86_32, x86_16, riscv64, arm32, jvm, auto
           --syntax <flavor>      x86 disassembly syntax: intel, att
           --extended-remote      Use GDB extended-remote protocol
           --cwd <dir>            Working directory / source search root
@@ -172,6 +178,14 @@ struct LaunchArguments {
                 config.transport = .mockFixture
             } else if backendID == "lldb-dap" {
                 config.transport = .localProcess
+            } else if backendID == "jdwp" {
+                config.transport = .remoteTCP
+                if port == nil && config.port == 1234 {
+                    config.port = 5005
+                }
+                if architecture == nil {
+                    config.architecture = .jvm
+                }
             } else if config.transport == .mockFixture || config.transport == .localProcess {
                 config.transport = .remoteTCP
             }
@@ -210,6 +224,8 @@ struct LaunchArguments {
             return "gdb-mi3"
         case "lldb", "lldb-dap", "dap", "macho", "mach-o":
             return "lldb-dap"
+        case "jdwp", "java", "jvm":
+            return "jdwp"
         case "mock":
             return "mock"
         default:
@@ -223,6 +239,7 @@ struct LaunchArguments {
         case "auto", "unknown": return .unknown
         case "x86_32", "x86-32", "i386": return .x86_32
         case "x86_16", "x86-16", "i8086": return .x86_16
+        case "jvm", "java", "bytecode": return .jvm
         default: return TargetArchitecture.fromGDBString(lower)
         }
     }

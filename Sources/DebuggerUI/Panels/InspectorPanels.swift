@@ -493,25 +493,39 @@ public struct BreakpointsPanel: View {
     @State private var newLocation: String = ""
     @State private var newCondition: String = ""
     @State private var newLogMessage: String = ""
-    @State private var newKind: BreakpointKind = .hardware
+    @State private var newKind: BreakpointKind = .software
     @State private var editingConditionBP: Breakpoint?
     @State private var editConditionInput: String = ""
 
     public init(store: DebugStore) {
         self.store = store
+        let defaultKind: BreakpointKind = store.capabilities.contains(.hardwareBreakpoints) ? .hardware : .software
+        _newKind = State(initialValue: defaultKind)
+    }
+
+    private var availableKinds: [BreakpointKind] {
+        var kinds: [BreakpointKind] = [.software]
+        if store.capabilities.contains(.hardwareBreakpoints) {
+            kinds.append(.hardware)
+        }
+        if store.capabilities.contains(.hardwareWatchpoints) {
+            kinds.append(contentsOf: [.watchWrite, .watchRead, .watchAccess])
+        }
+        kinds.append(.logpoint)
+        return kinds
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Picker("", selection: $newKind) {
-                    ForEach(BreakpointKind.allCases) { kind in
+                    ForEach(availableKinds) { kind in
                         Text(kind.rawValue).tag(kind)
                     }
                 }
                 .frame(width: 150)
 
-                TextField("Location (e.g. *0xffff800000102424, kmain, mmu.c:19)", text: $newLocation)
+                TextField("Location (e.g. Main.java:42, kmain, *0x1000)", text: $newLocation)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
                     .onSubmit(addBP)
@@ -596,6 +610,11 @@ public struct BreakpointsPanel: View {
                     }
                     .buttonStyle(.borderless)
                 }
+            }
+        }
+        .onChange(of: store.capabilities) { _, newCaps in
+            if !availableKinds.contains(newKind) {
+                newKind = newCaps.contains(.hardwareBreakpoints) ? .hardware : .software
             }
         }
         .popover(item: $editingConditionBP) { bp in
@@ -705,13 +724,13 @@ public struct ConsolePanel: View {
         self.store = store
     }
 
-    private var isLLDBSession: Bool {
-        store.sessionInfo?.backendID == "lldb-dap"
-    }
-
     private var consolePrompt: String {
         if isMonitorMode { return "(qemu)" }
-        return isLLDBSession ? "(lldb)" : "(gdb)"
+        return store.sessionInfo?.consolePrompt ?? "(gdb)"
+    }
+
+    private var consoleTitle: String {
+        store.sessionInfo?.consoleTitle ?? "Debugger Console"
     }
 
     private var filteredLines: [ConsoleLine] {
@@ -730,12 +749,17 @@ public struct ConsolePanel: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Picker("", selection: $isMonitorMode) {
-                    Text(isLLDBSession ? "LLDB Console" : "GDB Console").tag(false)
-                    Text("QEMU Monitor").tag(true)
+                if store.capabilities.contains(.monitorCommands) {
+                    Picker("", selection: $isMonitorMode) {
+                        Text(consoleTitle).tag(false)
+                        Text("QEMU Monitor").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                } else {
+                    Text(consoleTitle)
+                        .font(.system(size: 12, weight: .semibold))
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 220)
 
                 Picker("", selection: $streamFilter) {
                     ForEach(StreamFilter.allCases) { f in
@@ -760,7 +784,7 @@ public struct ConsolePanel: View {
                 Toggle("Pretty", isOn: $prettyPrint)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .help("Pretty-print structured GDB/MI3 and LLDB/DAP logs")
+                    .help("Pretty-print structured debugger wire logs")
                 Button("Clear") { store.consoleLines.removeAll() }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -801,9 +825,9 @@ public struct ConsolePanel: View {
             HStack(spacing: 8) {
                 Text(consolePrompt)
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundStyle(isMonitorMode ? Color.purple : (isLLDBSession ? Color.pink : Color.accentColor))
+                    .foregroundStyle(isMonitorMode ? Color.purple : Color.accentColor)
                 TextField(
-                    isMonitorMode ? "Enter QEMU monitor command…" : (isLLDBSession ? "Enter LLDB command…" : "Enter GDB command…"),
+                    isMonitorMode ? "Enter QEMU monitor command…" : "Enter \(consoleTitle) command…",
                     text: $input
                 )
                     .textFieldStyle(.plain)

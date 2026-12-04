@@ -1,0 +1,1309 @@
+import Foundation
+import DebuggerCore
+
+/// Production Java debugger backend speaking the Java Debug Wire Protocol (JDWP) over TCP.
+public actor JDWPBackend: DebuggerBackend {
+    public nonisolated let id: String = "jdwp"
+    public nonisolated let displayName: String = "Java (JDWP)"
+    public nonisolated let capabilities: BackendCapabilities = [
+        .mixedDisassembly,
+        .rawConsole
+    ]
+
+    public nonisolated let events: AsyncStream<DebugEvent>
+    private let eventContinuation: AsyncStream<DebugEvent>.Continuation
+
+    private let transport = JDWPTransport()
+    private var idSizes = JDWPIDSizes()
+    private var eventPumpTask: Task<Void, Never>?
+    private var isConnected = false
+    private var hasExited = false
+
+    private var currentThreadID: UInt64 = 0
+    private var cachedFrames: [CachedFrame] = []
+    private var activeStepRequestID: Int32?
+    private var managedBreakpoints: [ManagedBP] = []
+    private var nextBPID: Int = 1
+    private var watches: [VariableNode] = []
+
+    // Lightweight metadata caches (cleared on disconnect)
+    private var classSignatureCache: [UInt64: String] = [:]
+    private var classSourceFileCache: [UInt64: String] = [:]
+    private var methodInfoCache: [UInt64: [MethodEntry]] = [:]
+
+    private struct CachedFrame {
+        let frameID: UInt64
+        let threadID: UInt64
+        let typeTag: UInt8
+        let classID: UInt64
+        let methodID: UInt64
+        let codeIndex: UInt64
+        let methodName: String
+        let className: String
+        let sourceFile: String?
+        let line: Int?
+    }
+
+    private struct MethodEntry {
+        let id: UInt64
+        let name: String
+        let signature: String
+    }
+
+    private struct ManagedBP {
+        let id: String
+        let kind: BreakpointKind
+        let originalLocation: String
+        let fileQuery: String
+        let line: Int
+        var enabled: Bool
+        var condition: String?
+        var logMessage: String?
+        var hitCount: Int = 0
+        var jdwpRequestID: Int32?
+        var classPrepareRequestID: Int32?
+        var resolvedLocation: SourceLocation?
+        var resolvedAddress: Address?
+    }
+
+    public static var descriptor: BackendDescriptor {
+        BackendDescriptor(
+            id: "jdwp",
+            displayName: "Java (JDWP)",
+            subtitle: "Attach to any JVM via JDWP TCP socket (-agentlib:jdwp, default port 5005)",
+            iconSystemName: "cup.and.saucer",
+            capabilities: [.mixedDisassembly, .rawConsole],
+            factory: { JDWPBackend() }
+        )
+    }
+
+    public init() {
+        var cont: AsyncStream<DebugEvent>.Continuation!
+        self.events = AsyncStream<DebugEvent> { c in cont = c }
+        self.eventContinuation = cont
+    }
+
+    // MARK: - Session & Target Lifecycle
+
+    public func testConnection(config: TargetConnectionConfig) async -> ConnectionTestResult {
+        var checks: [ConnectionTestCheck] = []
+        let probe = JDWPTransport()
+        defer { Task { await probe.stop() } }
+
+        do {
+            try await probe.connect(host: config.host, port: config.port, timeoutSeconds: 5.0)
+            checks.append(ConnectionTestCheck(
+                label: "JDWP TCP Handshake",
+                passed: true,
+                detail: "Connected and completed JDWP-Handshake on \(config.host):\(config.port)"
+            ))
+
+            let verReply = try await probe.sendCommand(set: 1, command: 1, timeoutSeconds: 5.0)
+            guard verReply.errorCode == 0 else {
+                checks.append(ConnectionTestCheck(
+                    label: "VirtualMachine.Version",
+                    passed: false,
+                    detail: "JDWP error code \(verReply.errorCode)"
+                ))
+                return ConnectionTestResult(success: false, summary: "JDWP version query failed", checks: checks)
+            }
+
+            var reader = JDWPReader(verReply.payload)
+            let desc = (try? reader.readString()) ?? "JVM"
+            let major = (try? reader.readInt32()) ?? 0
+            let minor = (try? reader.readInt32()) ?? 0
+            let vmVersion = (try? reader.readString()) ?? ""
+            let vmName = (try? reader.readString()) ?? ""
+            checks.append(ConnectionTestCheck(
+                label: "Target JVM",
+                passed: true,
+                detail: "\(vmName) \(vmVersion) (JDWP \(major).\(minor)) — \(desc.components(separatedBy: .newlines).first ?? desc)"
+            ))
+
+            return ConnectionTestResult(success: true, summary: "JDWP connection succeeded", checks: checks)
+        } catch {
+            checks.append(ConnectionTestCheck(
+                label: "JDWP Connection",
+                passed: false,
+                detail: "\(error.localizedDescription). Ensure JVM is started with -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:\(config.port)"
+            ))
+            return ConnectionTestResult(success: false, summary: "JDWP connection failed", checks: checks)
+        }
+    }
+
+    public func connect(config: TargetConnectionConfig) async throws -> SessionInfo {
+        hasExited = false
+        try await transport.connect(host: config.host, port: config.port, timeoutSeconds: 8.0)
+
+        // 1. Query ID sizes
+        let idReply = try await sendChecked(set: 1, command: 7)
+        var idReader = JDWPReader(idReply.payload)
+        self.idSizes = JDWPIDSizes(
+            fieldIDSize: Int(try idReader.readInt32()),
+            methodIDSize: Int(try idReader.readInt32()),
+            objectIDSize: Int(try idReader.readInt32()),
+            referenceTypeIDSize: Int(try idReader.readInt32()),
+            frameIDSize: Int(try idReader.readInt32())
+        )
+
+        // 2. Query VM version
+        let verReply = try await sendChecked(set: 1, command: 1)
+        var verReader = JDWPReader(verReply.payload)
+        let desc = (try? verReader.readString()) ?? "JVM"
+        _ = try? verReader.readInt32()
+        _ = try? verReader.readInt32()
+        let vmVersion = (try? verReader.readString()) ?? ""
+        let vmName = (try? verReader.readString()) ?? "Java VM"
+
+        isConnected = true
+        startEventPump()
+
+        // 3. Subscribe to VM_DEATH so exit is detected cleanly
+        var deathWriter = JDWPWriter()
+        deathWriter.writeByte(99) // VM_DEATH
+        deathWriter.writeByte(0)  // SUSPEND_NONE
+        deathWriter.writeInt32(0) // 0 modifiers
+        _ = try? await transport.sendCommand(set: 15, command: 1, payload: deathWriter.data)
+
+        // 4. Suspend VM so initial state is inspectable (no-op if started with suspend=y)
+        _ = try? await transport.sendCommand(set: 1, command: 8)
+
+        let threads = (try? await fetchThreads()) ?? []
+        if let preferred = threads.first(where: { $0.name == "main" }) ?? threads.first,
+           let tid = UInt64(preferred.id) {
+            currentThreadID = tid
+        }
+
+        let frames = (try? await fetchStackFrames(threadID: currentThreadID > 0 ? String(currentThreadID) : nil, range: 0..<16)) ?? []
+        let initialPC = frames.first?.address
+
+        eventContinuation.yield(.consoleOutput(.log, "[JDWP] Connected to \(vmName) \(vmVersion) at \(config.host):\(config.port)\n"))
+        eventContinuation.yield(.consoleOutput(.log, "[JDWP] \(desc.trimmingCharacters(in: .whitespacesAndNewlines))\n"))
+
+        let title = "\(config.host):\(config.port) (JVM \(vmVersion))"
+        let info = SessionInfo(
+            backendID: id,
+            targetTitle: title,
+            architecture: .jvm,
+            initialPC: initialPC,
+            isRemote: true,
+            consolePrompt: "(jdwp)",
+            consoleTitle: "JDWP Console",
+            prefersSourceFirst: true
+        )
+        eventContinuation.yield(.connected(info))
+        return info
+    }
+
+    public func disconnect(killTarget: Bool) async throws {
+        if isConnected && !hasExited {
+            if killTarget {
+                var w = JDWPWriter()
+                w.writeInt32(0)
+                _ = try? await transport.sendCommand(set: 1, command: 10, payload: w.data, timeoutSeconds: 1.5)
+            } else {
+                _ = try? await transport.sendCommand(set: 1, command: 6, timeoutSeconds: 1.5) // Dispose
+            }
+        }
+        eventPumpTask?.cancel()
+        eventPumpTask = nil
+        await transport.stop()
+        isConnected = false
+        hasExited = false
+        currentThreadID = 0
+        cachedFrames.removeAll()
+        managedBreakpoints.removeAll()
+        watches.removeAll()
+        classSignatureCache.removeAll()
+        classSourceFileCache.removeAll()
+        methodInfoCache.removeAll()
+        eventContinuation.yield(.disconnected(reason: "JDWP disconnected"))
+    }
+
+    public func loadSymbols(path: String, textOffset: Address?) async throws {}
+    public func setArchitecture(_ arch: TargetArchitecture) async throws {}
+
+    // MARK: - Execution Control
+
+    public func continueExecution() async throws {
+        await clearActiveStepIfNeeded()
+        _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
+        if !hasExited {
+            eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
+        }
+    }
+
+    public func interrupt() async throws {
+        _ = try await sendChecked(set: 1, command: 8) // VirtualMachine.Suspend
+        let frames = (try? await fetchStackFrames(threadID: currentThreadID > 0 ? String(currentThreadID) : nil, range: 0..<1)) ?? []
+        let top = frames.first
+        eventContinuation.yield(.stopped(StopInfo(
+            reason: .paused,
+            address: top?.address,
+            threadID: currentThreadID > 0 ? String(currentThreadID) : nil,
+            location: top?.location,
+            functionName: top?.functionName
+        )))
+    }
+
+    public func stepOver(granularity: StepGranularity) async throws {
+        try await performStep(depth: 1, granularity: granularity) // OVER = 1
+    }
+
+    public func stepInto(granularity: StepGranularity) async throws {
+        try await performStep(depth: 0, granularity: granularity) // INTO = 0
+    }
+
+    public func stepOut() async throws {
+        try await performStep(depth: 2, granularity: .sourceLine) // OUT = 2
+    }
+
+    public func runToAddress(_ address: Address) async throws {
+        guard let top = cachedFrames.first else { throw BackendError.unsupportedCapability("Run to bytecode index") }
+        let reqID = try await setLocationBreakpoint(
+            typeTag: top.typeTag,
+            classID: top.classID,
+            methodID: top.methodID,
+            codeIndex: address.rawValue,
+            oneShot: true
+        )
+        _ = reqID
+        try await continueExecution()
+    }
+
+    public func setProgramCounter(_ address: Address) async throws {
+        throw BackendError.unsupportedCapability("Set Program Counter in JVM")
+    }
+
+    private func performStep(depth: Int32, granularity: StepGranularity) async throws {
+        guard currentThreadID != 0 else {
+            throw BackendError.commandFailed(command: "step", message: "No active JVM thread selected")
+        }
+        await clearActiveStepIfNeeded()
+
+        var w = JDWPWriter()
+        w.writeByte(1) // EventKind: SINGLE_STEP
+        w.writeByte(2) // SuspendPolicy: SUSPEND_ALL
+        w.writeInt32(2) // 2 modifiers: Count + Step
+
+        // Modifier 1: Count = 1 (one-shot)
+        w.writeByte(1)
+        w.writeInt32(1)
+
+        // Modifier 2: Step (modKind = 10)
+        w.writeByte(10)
+        w.writeID(currentThreadID, size: idSizes.objectIDSize)
+        w.writeInt32(granularity == .instruction ? 0 : 1) // MIN = 0, LINE = 1
+        w.writeInt32(depth) // INTO = 0, OVER = 1, OUT = 2
+
+        let reply = try await sendChecked(set: 15, command: 1, payload: w.data)
+        var reader = JDWPReader(reply.payload)
+        activeStepRequestID = try reader.readInt32()
+
+        _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
+        if !hasExited {
+            eventContinuation.yield(.running(threadID: String(currentThreadID)))
+        }
+    }
+
+    private func clearActiveStepIfNeeded() async {
+        if let reqID = activeStepRequestID {
+            activeStepRequestID = nil
+            var w = JDWPWriter()
+            w.writeByte(1) // SINGLE_STEP
+            w.writeInt32(reqID)
+            _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
+        }
+    }
+
+    // MARK: - Breakpoints
+
+    public func addBreakpoint(_ spec: BreakpointSpec) async throws -> Breakpoint {
+        let loc = spec.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = loc.lastIndex(of: ":"),
+              let line = Int(loc[loc.index(after: colon)...])
+        else {
+            throw BackendError.commandFailed(command: "addBreakpoint", message: "Expected File.java:line format")
+        }
+        let filePart = String(loc[..<colon])
+        let id = "\(nextBPID)"
+        nextBPID += 1
+
+        var bp = ManagedBP(
+            id: id,
+            kind: spec.kind == .hardware ? .software : spec.kind,
+            originalLocation: loc,
+            fileQuery: filePart,
+            line: line,
+            enabled: true,
+            condition: spec.condition,
+            logMessage: spec.logMessage
+        )
+
+        if let resolved = try? await resolveBreakpointInLoadedClasses(fileQuery: filePart, line: line) {
+            let reqID = try await setLocationBreakpoint(
+                typeTag: resolved.typeTag,
+                classID: resolved.classID,
+                methodID: resolved.methodID,
+                codeIndex: resolved.codeIndex,
+                oneShot: false
+            )
+            bp.jdwpRequestID = reqID
+            bp.resolvedAddress = Address(resolved.codeIndex)
+            bp.resolvedLocation = SourceLocation(file: filePart, fullPath: filePart, line: line)
+        } else {
+            // Class not loaded yet: install a deferred CLASS_PREPARE request
+            let stem = ((filePart as NSString).lastPathComponent as NSString).deletingPathExtension
+            var w = JDWPWriter()
+            w.writeByte(8) // CLASS_PREPARE
+            w.writeByte(2) // SUSPEND_ALL
+            w.writeInt32(1)
+            w.writeByte(5) // ClassMatch
+            w.writeString("*\(stem)*")
+            if let rep = try? await sendChecked(set: 15, command: 1, payload: w.data) {
+                var r = JDWPReader(rep.payload)
+                bp.classPrepareRequestID = try? r.readInt32()
+            }
+            bp.resolvedLocation = SourceLocation(file: filePart, fullPath: filePart, line: line)
+        }
+
+        managedBreakpoints.append(bp)
+        return toPublicBreakpoint(bp)
+    }
+
+    public func removeBreakpoint(id: String) async throws {
+        guard let idx = managedBreakpoints.firstIndex(where: { $0.id == id }) else { return }
+        let bp = managedBreakpoints.remove(at: idx)
+        if let reqID = bp.jdwpRequestID {
+            var w = JDWPWriter()
+            w.writeByte(2) // BREAKPOINT
+            w.writeInt32(reqID)
+            _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
+        }
+        if let prepID = bp.classPrepareRequestID {
+            var w = JDWPWriter()
+            w.writeByte(8) // CLASS_PREPARE
+            w.writeInt32(prepID)
+            _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
+        }
+    }
+
+    public func setBreakpointEnabled(id: String, enabled: Bool) async throws {
+        guard let idx = managedBreakpoints.firstIndex(where: { $0.id == id }) else { return }
+        managedBreakpoints[idx].enabled = enabled
+        if !enabled, let reqID = managedBreakpoints[idx].jdwpRequestID {
+            var w = JDWPWriter()
+            w.writeByte(2)
+            w.writeInt32(reqID)
+            _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
+            managedBreakpoints[idx].jdwpRequestID = nil
+        } else if enabled && managedBreakpoints[idx].jdwpRequestID == nil {
+            let bp = managedBreakpoints[idx]
+            if let resolved = try? await resolveBreakpointInLoadedClasses(fileQuery: bp.fileQuery, line: bp.line) {
+                managedBreakpoints[idx].jdwpRequestID = try? await setLocationBreakpoint(
+                    typeTag: resolved.typeTag,
+                    classID: resolved.classID,
+                    methodID: resolved.methodID,
+                    codeIndex: resolved.codeIndex,
+                    oneShot: false
+                )
+            }
+        }
+    }
+
+    public func setBreakpointCondition(id: String, condition: String?) async throws {
+        guard let idx = managedBreakpoints.firstIndex(where: { $0.id == id }) else { return }
+        managedBreakpoints[idx].condition = condition
+    }
+
+    public func listBreakpoints() async throws -> [Breakpoint] {
+        managedBreakpoints.map(toPublicBreakpoint)
+    }
+
+    private func setLocationBreakpoint(
+        typeTag: UInt8,
+        classID: UInt64,
+        methodID: UInt64,
+        codeIndex: UInt64,
+        oneShot: Bool
+    ) async throws -> Int32 {
+        var w = JDWPWriter()
+        w.writeByte(2) // EventKind: BREAKPOINT
+        w.writeByte(2) // SuspendPolicy: SUSPEND_ALL
+        w.writeInt32(oneShot ? 2 : 1)
+        if oneShot {
+            w.writeByte(1) // Count
+            w.writeInt32(1)
+        }
+        w.writeByte(7) // LocationOnly
+        w.writeByte(typeTag)
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        w.writeID(methodID, size: idSizes.methodIDSize)
+        w.writeUInt64(codeIndex)
+        let reply = try await sendChecked(set: 15, command: 1, payload: w.data)
+        var r = JDWPReader(reply.payload)
+        return try r.readInt32()
+    }
+
+    private func resolveBreakpointInLoadedClasses(
+        fileQuery: String,
+        line: Int
+    ) async throws -> (typeTag: UInt8, classID: UInt64, methodID: UInt64, codeIndex: UInt64)? {
+        let targetBase = (fileQuery as NSString).lastPathComponent
+        let targetStem = (targetBase as NSString).deletingPathExtension
+
+        let reply = try await sendChecked(set: 1, command: 3) // VirtualMachine.AllClasses
+        var reader = JDWPReader(reply.payload)
+        let count = Int(try reader.readInt32())
+
+        var candidates: [(typeTag: UInt8, classID: UInt64, sig: String)] = []
+        for _ in 0..<count {
+            let typeTag = try reader.readByte()
+            let classID = try reader.readID(size: idSizes.referenceTypeIDSize)
+            let sig = try reader.readString()
+            _ = try reader.readInt32() // status
+            classSignatureCache[classID] = sig
+            if sig.contains("/\(targetStem);") || sig.contains("/\(targetStem)$") || sig == "L\(targetStem);" {
+                candidates.append((typeTag, classID, sig))
+            }
+        }
+
+        for cand in candidates {
+            if let srcFile = await fetchSourceFileName(classID: cand.classID), srcFile != targetBase {
+                continue
+            }
+            let methods = await fetchMethods(classID: cand.classID)
+            for m in methods {
+                if let table = await fetchLineTable(classID: cand.classID, methodID: m.id) {
+                    if let hit = table.first(where: { $0.line == line }) {
+                        return (cand.typeTag, cand.classID, m.id, hit.codeIndex)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func toPublicBreakpoint(_ bp: ManagedBP) -> Breakpoint {
+        Breakpoint(
+            id: bp.id,
+            kind: bp.kind,
+            address: bp.resolvedAddress,
+            location: bp.resolvedLocation,
+            symbol: nil,
+            originalLocation: bp.originalLocation,
+            enabled: bp.enabled,
+            condition: bp.condition,
+            hitCount: bp.hitCount,
+            logMessage: bp.logMessage
+        )
+    }
+
+    // MARK: - Threads & Stack Frames
+
+    public func fetchThreads() async throws -> [ThreadInfo] {
+        let reply = try await sendChecked(set: 1, command: 4) // VirtualMachine.AllThreads
+        var reader = JDWPReader(reply.payload)
+        let count = Int(try reader.readInt32())
+        var tids: [UInt64] = []
+        tids.reserveCapacity(count)
+        for _ in 0..<count {
+            tids.append(try reader.readID(size: idSizes.objectIDSize))
+        }
+
+        var result: [ThreadInfo] = []
+        for tid in tids {
+            let name = await fetchThreadName(threadID: tid)
+            let statusStr = await fetchThreadStatus(threadID: tid)
+            result.append(ThreadInfo(
+                id: String(tid),
+                name: name.isEmpty ? "Thread-\(tid)" : name,
+                targetID: "jvm-thread-\(tid)",
+                state: statusStr,
+                isCurrent: tid == currentThreadID
+            ))
+        }
+        return result
+    }
+
+    public func selectThread(id: String) async throws {
+        if let tid = UInt64(id) {
+            currentThreadID = tid
+        }
+    }
+
+    public func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame] {
+        let tid = threadID.flatMap(UInt64.init) ?? currentThreadID
+        guard tid != 0 else { return [] }
+
+        var w = JDWPWriter()
+        w.writeID(tid, size: idSizes.objectIDSize)
+        w.writeInt32(Int32(range.lowerBound))
+        w.writeInt32(Int32(range.count))
+
+        let reply = try await sendChecked(set: 11, command: 6, payload: w.data) // ThreadReference.Frames
+        var reader = JDWPReader(reply.payload)
+        let count = Int(try reader.readInt32())
+
+        var frames: [StackFrame] = []
+        var newCached: [CachedFrame] = []
+
+        for idx in 0..<count {
+            let frameID = try reader.readID(size: idSizes.frameIDSize)
+            let typeTag = try reader.readByte()
+            let classID = try reader.readID(size: idSizes.referenceTypeIDSize)
+            let methodID = try reader.readID(size: idSizes.methodIDSize)
+            let codeIndex = try reader.readUInt64()
+
+            let sig = await fetchClassSignature(classID: classID) ?? "Unknown"
+            let className = Self.formatJavaClassName(fromSignature: sig)
+            let methods = await fetchMethods(classID: classID)
+            let methodName = methods.first(where: { $0.id == methodID })?.name ?? "method#\(methodID)"
+            let srcName = await fetchSourceFileName(classID: classID)
+            let lineNum = await resolveLineNumber(classID: classID, methodID: methodID, codeIndex: codeIndex)
+
+            let relativePath: String? = {
+                guard let srcName else { return nil }
+                let pkgPath = Self.packagePath(fromSignature: sig)
+                return pkgPath.isEmpty ? srcName : "\(pkgPath)/\(srcName)"
+            }()
+            let sourceLoc = (relativePath != nil && lineNum != nil)
+                ? SourceLocation(file: relativePath!, fullPath: relativePath!, line: lineNum!)
+                : nil
+
+            newCached.append(CachedFrame(
+                frameID: frameID,
+                threadID: tid,
+                typeTag: typeTag,
+                classID: classID,
+                methodID: methodID,
+                codeIndex: codeIndex,
+                methodName: methodName,
+                className: className,
+                sourceFile: relativePath,
+                line: lineNum
+            ))
+
+            frames.append(StackFrame(
+                level: range.lowerBound + idx,
+                address: Address(codeIndex),
+                functionName: "\(className).\(methodName)",
+                location: sourceLoc,
+                architecture: .jvm
+            ))
+        }
+
+        if range.lowerBound == 0 {
+            cachedFrames = newCached
+        }
+        return frames
+    }
+
+    // MARK: - Registers & Memory (Not applicable to JVM)
+
+    public func fetchRegisters(threadID: String?, frameIndex: Int) async throws -> [RegisterValue] { [] }
+    public func writeRegister(name: String, hexValue: String) async throws {
+        throw BackendError.unsupportedCapability("CPU registers in JVM")
+    }
+    public func readMemory(address: Address, count: Int, space: MemorySpace) async throws -> MemoryChunk {
+        MemoryChunk(address: address, space: space, bytes: Data())
+    }
+    public func writeMemory(address: Address, bytes: Data) async throws {
+        throw BackendError.unsupportedCapability("Raw memory write in JVM")
+    }
+    public func fetchMemoryRegions() async throws -> [MemoryRegion] { [] }
+
+    // MARK: - Disassembly (JVM Bytecode via Method.Bytecodes)
+
+    public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
+        guard let frame = cachedFrames.first else { return [] }
+        var w = JDWPWriter()
+        w.writeID(frame.classID, size: idSizes.referenceTypeIDSize)
+        w.writeID(frame.methodID, size: idSizes.methodIDSize)
+
+        let reply = try await sendChecked(set: 6, command: 3, payload: w.data) // Method.Bytecodes
+        var reader = JDWPReader(reply.payload)
+        let len = Int(try reader.readInt32())
+        let bytes = try reader.readBytes(len)
+
+        let lineTable = await fetchLineTable(classID: frame.classID, methodID: frame.methodID) ?? []
+        var lineByBCI: [Int: Int] = [:]
+        for entry in lineTable {
+            lineByBCI[Int(entry.codeIndex)] = entry.line
+        }
+
+        let insns = JVMBytecodeDecoder.decode(
+            bytes: bytes,
+            functionName: "\(frame.className).\(frame.methodName)",
+            sourceFile: frame.sourceFile,
+            lineByBCI: lineByBCI
+        )
+
+        if mode == .assemblyOnly {
+            return insns.map { DisassemblyItem(instruction: $0) }
+        }
+
+        var items: [DisassemblyItem] = []
+        var lastLine: Int? = nil
+        for ins in insns {
+            if let file = ins.sourceFile, let line = ins.sourceLine, line != lastLine {
+                items.append(DisassemblyItem(sourceFile: file, line: line))
+                lastLine = line
+            }
+            items.append(DisassemblyItem(instruction: ins))
+        }
+        return items
+    }
+
+    public func fetchSourceFiles() async throws -> [String] {
+        let reply = try await sendChecked(set: 1, command: 3) // VirtualMachine.AllClasses
+        var reader = JDWPReader(reply.payload)
+        let count = Int(try reader.readInt32())
+        var seen = Set<String>()
+        var files: [String] = []
+        var sampled = 0
+        for _ in 0..<count {
+            _ = try reader.readByte()
+            let classID = try reader.readID(size: idSizes.referenceTypeIDSize)
+            let sig = try reader.readString()
+            _ = try reader.readInt32()
+            // Skip JDK/system classes so the source browser focuses on user application code
+            if sig.hasPrefix("Ljava/") || sig.hasPrefix("Ljavax/") || sig.hasPrefix("Lsun/") || sig.hasPrefix("Ljdk/") || sig.hasPrefix("[") {
+                continue
+            }
+            sampled += 1
+            if sampled > 120 { break }
+            if let srcName = await fetchSourceFileName(classID: classID) {
+                let pkg = Self.packagePath(fromSignature: sig)
+                let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
+                if seen.insert(rel).inserted {
+                    files.append(rel)
+                }
+            }
+        }
+        return files.sorted()
+    }
+
+    // MARK: - Variables, Lazy Expansion & Expressions
+
+    public func fetchLocals(threadID: String?, frameIndex: Int) async throws -> [VariableNode] {
+        guard frameIndex >= 0, frameIndex < cachedFrames.count else { return [] }
+        let frame = cachedFrames[frameIndex]
+        var nodes: [VariableNode] = []
+
+        // 1. `this` object (if instance method)
+        var thisW = JDWPWriter()
+        thisW.writeID(frame.threadID, size: idSizes.objectIDSize)
+        thisW.writeID(frame.frameID, size: idSizes.frameIDSize)
+        if let thisReply = try? await sendChecked(set: 16, command: 3, payload: thisW.data) {
+            var r = JDWPReader(thisReply.payload)
+            if let tag = try? r.readByte(), let objID = try? r.readID(size: idSizes.objectIDSize), objID != 0 {
+                let formatted = await formatTaggedObject(tag: tag, objectID: objID, name: "this")
+                nodes.append(formatted)
+            }
+        }
+
+        // 2. Method.VariableTable (CmdSet 6, Cmd 2)
+        var vtW = JDWPWriter()
+        vtW.writeID(frame.classID, size: idSizes.referenceTypeIDSize)
+        vtW.writeID(frame.methodID, size: idSizes.methodIDSize)
+        guard let vtReply = try? await sendChecked(set: 6, command: 2, payload: vtW.data) else {
+            return nodes
+        }
+
+        var vtReader = JDWPReader(vtReply.payload)
+        _ = try vtReader.readInt32() // argCnt
+        let slotCount = Int(try vtReader.readInt32())
+
+        struct SlotInfo {
+            let name: String
+            let signature: String
+            let slot: Int32
+            let tag: UInt8
+        }
+
+        var activeSlots: [SlotInfo] = []
+        for _ in 0..<slotCount {
+            let codeIndex = try vtReader.readUInt64()
+            let name = try vtReader.readString()
+            let sig = try vtReader.readString()
+            let length = try vtReader.readUInt32()
+            let slot = try vtReader.readInt32()
+            if name == "this" { continue }
+            if frame.codeIndex >= codeIndex && frame.codeIndex <= codeIndex &+ UInt64(length) {
+                let tag = sig.utf8.first ?? UInt8(ascii: "L")
+                activeSlots.append(SlotInfo(name: name, signature: sig, slot: slot, tag: tag))
+            }
+        }
+
+        guard !activeSlots.isEmpty else { return nodes }
+
+        // 3. StackFrame.GetValues (CmdSet 16, Cmd 1)
+        var gvW = JDWPWriter()
+        gvW.writeID(frame.threadID, size: idSizes.objectIDSize)
+        gvW.writeID(frame.frameID, size: idSizes.frameIDSize)
+        gvW.writeInt32(Int32(activeSlots.count))
+        for s in activeSlots {
+            gvW.writeInt32(s.slot)
+            gvW.writeByte(s.tag)
+        }
+
+        let gvReply = try await sendChecked(set: 16, command: 1, payload: gvW.data)
+        var gvReader = JDWPReader(gvReply.payload)
+        let valCount = Int(try gvReader.readInt32())
+        for idx in 0..<min(valCount, activeSlots.count) {
+            let s = activeSlots[idx]
+            let node = try await readTaggedValue(from: &gvReader, name: s.name, fallbackType: Self.formatJavaType(s.signature))
+            nodes.append(node)
+        }
+
+        return nodes
+    }
+
+    public func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
+        let eval = try await evaluateExpression(expression, frameIndex: frameIndex)
+        let node = VariableNode(
+            id: "watch_\(watches.count + 1)_\(expression)",
+            name: expression,
+            expression: expression,
+            typeName: eval.typeName ?? "Object",
+            value: eval.value
+        )
+        watches.append(node)
+        return node
+    }
+
+    public func expandVariable(id: String) async throws -> [VariableNode] {
+        if id.hasPrefix("arr:"), let arrID = UInt64(id.dropFirst(4)) {
+            return try await expandArray(objectID: arrID)
+        }
+        if id.hasPrefix("obj:"), let objID = UInt64(id.dropFirst(4)) {
+            return try await expandObject(objectID: objID)
+        }
+        return []
+    }
+
+    public func updateVariables() async throws -> [VariableDelta] { [] }
+
+    public func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BackendError.commandFailed(command: "evaluate", message: "Empty expression")
+        }
+
+        // Support dotted / indexed paths like `count`, `this.user.name`, `items[0]`
+        let segments = Self.splitExpressionPath(trimmed)
+        guard let rootName = segments.first else {
+            throw BackendError.commandFailed(command: "evaluate", message: "Invalid expression")
+        }
+
+        let locals = try await fetchLocals(threadID: nil, frameIndex: frameIndex)
+        guard var current = locals.first(where: { $0.name == rootName }) else {
+            throw BackendError.commandFailed(command: "evaluate", message: "No local variable '\(rootName)' in current frame")
+        }
+
+        for seg in segments.dropFirst() {
+            let children = try await expandVariable(id: current.id)
+            guard let next = children.first(where: { $0.name == seg }) else {
+                throw BackendError.commandFailed(command: "evaluate", message: "Member '\(seg)' not found on '\(current.name)'")
+            }
+            current = next
+        }
+
+        return EvalResult(expression: trimmed, value: current.value, typeName: current.typeName)
+    }
+
+    // MARK: - Console
+
+    public func executeConsoleCommand(_ command: String) async throws -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).map(String.init)
+        let cmd = parts.first?.lowercased() ?? ""
+        let arg = parts.count > 1 ? parts[1] : ""
+
+        switch cmd {
+        case "help", "?":
+            return "JDWP console commands: version, threads, bt, locals, eval <expr>, classes [filter]\n"
+        case "version":
+            let rep = try await sendChecked(set: 1, command: 1)
+            var r = JDWPReader(rep.payload)
+            return ((try? r.readString()) ?? "JVM") + "\n"
+        case "threads":
+            let list = try await fetchThreads()
+            return list.map { "\($0.isCurrent ? "*" : " ") [\($0.id)] \($0.name) (\($0.state))" }.joined(separator: "\n") + "\n"
+        case "bt", "where":
+            let frames = try await fetchStackFrames(threadID: nil, range: 0..<32)
+            return frames.map { "#\($0.level) \($0.functionName) (\($0.location?.displayName ?? "bci:\($0.address.rawValue)"))" }.joined(separator: "\n") + "\n"
+        case "locals":
+            let locs = try await fetchLocals(threadID: nil, frameIndex: 0)
+            return locs.map { "\($0.name): \($0.typeName) = \($0.value)" }.joined(separator: "\n") + "\n"
+        case "eval", "p", "print":
+            let res = try await evaluateExpression(arg, frameIndex: 0)
+            return "\(res.expression) = \(res.value) (\(res.typeName ?? ""))\n"
+        case "classes":
+            let files = try await fetchSourceFiles()
+            let filtered = arg.isEmpty ? files : files.filter { $0.localizedCaseInsensitiveContains(arg) }
+            return filtered.prefix(50).joined(separator: "\n") + "\n"
+        default:
+            if !trimmed.isEmpty, let res = try? await evaluateExpression(trimmed, frameIndex: 0) {
+                return "\(res.expression) = \(res.value)\n"
+            }
+            return "Unknown JDWP command '\(trimmed)'. Type 'help' for available commands.\n"
+        }
+    }
+
+    public func executeMonitorCommand(_ command: String) async throws -> String {
+        throw BackendError.unsupportedCapability("QEMU Monitor commands in JDWP")
+    }
+
+    // MARK: - Event Pump
+
+    private func startEventPump() {
+        eventPumpTask?.cancel()
+        eventPumpTask = Task { [weak self] in
+            guard let self else { return }
+            for await packet in self.transport.events {
+                await self.handleEventPacket(packet)
+            }
+        }
+    }
+
+    private func handleEventPacket(_ packet: JDWPPacket) async {
+        // Synthetic disconnect notification from transport readLoop
+        if packet.commandSet == 64 && packet.command == 255 {
+            isConnected = false
+            if !hasExited {
+                hasExited = true
+                eventContinuation.yield(.stopped(StopInfo(reason: .exited)))
+            }
+            return
+        }
+
+        // Event.Composite (CmdSet 64, Cmd 100)
+        guard packet.commandSet == 64, packet.command == 100 else { return }
+        var reader = JDWPReader(packet.payload)
+        guard let _ = try? reader.readByte(), // suspendPolicy
+              let eventCount = try? reader.readInt32()
+        else { return }
+
+        for _ in 0..<Int(eventCount) {
+            guard let kind = try? reader.readByte() else { break }
+            switch kind {
+            case 1, 2: // SINGLE_STEP or BREAKPOINT
+                guard let reqID = try? reader.readInt32(),
+                      let tid = try? reader.readID(size: idSizes.objectIDSize),
+                      let _ = try? reader.readByte(), // typeTag
+                      let classID = try? reader.readID(size: idSizes.referenceTypeIDSize),
+                      let methodID = try? reader.readID(size: idSizes.methodIDSize),
+                      let codeIndex = try? reader.readUInt64()
+                else { break }
+
+                currentThreadID = tid
+                if kind == 1 { activeStepRequestID = nil }
+
+                var bpID: String? = nil
+                if kind == 2, let idx = managedBreakpoints.firstIndex(where: { $0.jdwpRequestID == reqID }) {
+                    managedBreakpoints[idx].hitCount += 1
+                    bpID = managedBreakpoints[idx].id
+                }
+
+                let sig = await fetchClassSignature(classID: classID) ?? ""
+                let src = await fetchSourceFileName(classID: classID)
+                let line = await resolveLineNumber(classID: classID, methodID: methodID, codeIndex: codeIndex)
+                let relPath = src.map { name -> String in
+                    let pkg = Self.packagePath(fromSignature: sig)
+                    return pkg.isEmpty ? name : "\(pkg)/\(name)"
+                }
+                let loc = (relPath != nil && line != nil) ? SourceLocation(file: relPath!, fullPath: relPath!, line: line!) : nil
+
+                eventContinuation.yield(.stopped(StopInfo(
+                    reason: kind == 2 ? .breakpointHit : .endSteppingRange,
+                    address: Address(codeIndex),
+                    threadID: String(tid),
+                    location: loc,
+                    breakpointID: bpID
+                )))
+
+            case 8: // CLASS_PREPARE (resolve deferred breakpoints & resume)
+                guard let reqID = try? reader.readInt32(),
+                      let _ = try? reader.readID(size: idSizes.objectIDSize), // thread
+                      let typeTag = try? reader.readByte(),
+                      let classID = try? reader.readID(size: idSizes.referenceTypeIDSize),
+                      let sig = try? reader.readString(),
+                      let _ = try? reader.readInt32() // status
+                else { break }
+                classSignatureCache[classID] = sig
+
+                for idx in managedBreakpoints.indices where managedBreakpoints[idx].classPrepareRequestID == reqID {
+                    let bp = managedBreakpoints[idx]
+                    let methods = await fetchMethods(classID: classID)
+                    for m in methods {
+                        if let table = await fetchLineTable(classID: classID, methodID: m.id),
+                           let hit = table.first(where: { $0.line == bp.line }) {
+                            managedBreakpoints[idx].jdwpRequestID = try? await setLocationBreakpoint(
+                                typeTag: typeTag,
+                                classID: classID,
+                                methodID: m.id,
+                                codeIndex: hit.codeIndex,
+                                oneShot: false
+                            )
+                            managedBreakpoints[idx].resolvedAddress = Address(hit.codeIndex)
+                            break
+                        }
+                    }
+                }
+                _ = try? await transport.sendCommand(set: 1, command: 9) // Resume after deferred BP bind
+
+            case 99: // VM_DEATH
+                hasExited = true
+                eventContinuation.yield(.consoleOutput(.log, "[JVM exited]\n"))
+                eventContinuation.yield(.stopped(StopInfo(reason: .exited)))
+
+            default:
+                break
+            }
+        }
+    }
+
+    // MARK: - JDWP Query Helpers
+
+    private func sendChecked(set: UInt8, command: UInt8, payload: Data = Data()) async throws -> JDWPPacket {
+        let reply = try await transport.sendCommand(set: set, command: command, payload: payload)
+        guard reply.errorCode == 0 else {
+            throw BackendError.commandFailed(command: "JDWP(\(set),\(command))", message: "JDWP error \(reply.errorCode)")
+        }
+        return reply
+    }
+
+    private func fetchThreadName(threadID: UInt64) async -> String {
+        var w = JDWPWriter()
+        w.writeID(threadID, size: idSizes.objectIDSize)
+        guard let rep = try? await sendChecked(set: 11, command: 1, payload: w.data) else { return "" }
+        var r = JDWPReader(rep.payload)
+        return (try? r.readString()) ?? ""
+    }
+
+    private func fetchThreadStatus(threadID: UInt64) async -> String {
+        var w = JDWPWriter()
+        w.writeID(threadID, size: idSizes.objectIDSize)
+        guard let rep = try? await sendChecked(set: 11, command: 4, payload: w.data) else { return "unknown" }
+        var r = JDWPReader(rep.payload)
+        let threadStatus = (try? r.readInt32()) ?? -1
+        let suspendStatus = (try? r.readInt32()) ?? 0
+        if suspendStatus != 0 { return "suspended" }
+        switch threadStatus {
+        case 0: return "zombie"
+        case 1: return "running"
+        case 2: return "sleeping"
+        case 3: return "monitor"
+        case 4: return "wait"
+        default: return "unknown"
+        }
+    }
+
+    private func fetchClassSignature(classID: UInt64) async -> String? {
+        if let cached = classSignatureCache[classID] { return cached }
+        var w = JDWPWriter()
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        guard let rep = try? await sendChecked(set: 2, command: 1, payload: w.data) else { return nil }
+        var r = JDWPReader(rep.payload)
+        if let sig = try? r.readString() {
+            classSignatureCache[classID] = sig
+            return sig
+        }
+        return nil
+    }
+
+    private func fetchSourceFileName(classID: UInt64) async -> String? {
+        if let cached = classSourceFileCache[classID] { return cached }
+        var w = JDWPWriter()
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        guard let rep = try? await sendChecked(set: 2, command: 7, payload: w.data) else { return nil }
+        var r = JDWPReader(rep.payload)
+        if let name = try? r.readString(), !name.isEmpty {
+            classSourceFileCache[classID] = name
+            return name
+        }
+        return nil
+    }
+
+    private func fetchMethods(classID: UInt64) async -> [MethodEntry] {
+        if let cached = methodInfoCache[classID] { return cached }
+        var w = JDWPWriter()
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        guard let rep = try? await sendChecked(set: 2, command: 5, payload: w.data) else { return [] }
+        var r = JDWPReader(rep.payload)
+        guard let count = try? r.readInt32() else { return [] }
+        var out: [MethodEntry] = []
+        for _ in 0..<Int(count) {
+            guard let mid = try? r.readID(size: idSizes.methodIDSize),
+                  let name = try? r.readString(),
+                  let sig = try? r.readString(),
+                  let _ = try? r.readInt32()
+            else { break }
+            out.append(MethodEntry(id: mid, name: name, signature: sig))
+        }
+        methodInfoCache[classID] = out
+        return out
+    }
+
+    private func fetchLineTable(classID: UInt64, methodID: UInt64) async -> [(codeIndex: UInt64, line: Int)]? {
+        var w = JDWPWriter()
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        w.writeID(methodID, size: idSizes.methodIDSize)
+        guard let rep = try? await sendChecked(set: 6, command: 1, payload: w.data) else { return nil }
+        var r = JDWPReader(rep.payload)
+        _ = try? r.readUInt64() // start
+        _ = try? r.readUInt64() // end
+        guard let count = try? r.readInt32() else { return nil }
+        var entries: [(UInt64, Int)] = []
+        for _ in 0..<Int(count) {
+            guard let bci = try? r.readUInt64(), let line = try? r.readInt32() else { break }
+            entries.append((bci, Int(line)))
+        }
+        return entries
+    }
+
+    private func resolveLineNumber(classID: UInt64, methodID: UInt64, codeIndex: UInt64) async -> Int? {
+        guard let table = await fetchLineTable(classID: classID, methodID: methodID), !table.isEmpty else { return nil }
+        var best: Int? = nil
+        for entry in table {
+            if entry.codeIndex <= codeIndex {
+                best = entry.line
+            } else {
+                break
+            }
+        }
+        return best ?? table.first?.line
+    }
+
+    // MARK: - Tagged Values & Object/Array Expansion
+
+    private func readTaggedValue(from r: inout JDWPReader, name: String, fallbackType: String) async throws -> VariableNode {
+        let tag = try r.readByte()
+        switch tag {
+        case UInt8(ascii: "B"):
+            let v = Int8(bitPattern: try r.readByte())
+            return VariableNode(id: "val_\(name)", name: name, typeName: "byte", value: "\(v)")
+        case UInt8(ascii: "C"):
+            let v = try r.readUInt16()
+            let ch = UnicodeScalar(v).map { "'\($0)'" } ?? "\(v)"
+            return VariableNode(id: "val_\(name)", name: name, typeName: "char", value: ch)
+        case UInt8(ascii: "D"):
+            let bits = try r.readUInt64()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "double", value: "\(Double(bitPattern: bits))")
+        case UInt8(ascii: "F"):
+            let bits = try r.readUInt32()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "float", value: "\(Float(bitPattern: bits))")
+        case UInt8(ascii: "I"):
+            let v = try r.readInt32()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "int", value: "\(v)")
+        case UInt8(ascii: "J"):
+            let v = try r.readInt64()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "long", value: "\(v)")
+        case UInt8(ascii: "S"):
+            let v = try r.readInt16()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "short", value: "\(v)")
+        case UInt8(ascii: "Z"):
+            let v = try r.readByte()
+            return VariableNode(id: "val_\(name)", name: name, typeName: "boolean", value: v != 0 ? "true" : "false")
+        case UInt8(ascii: "V"):
+            return VariableNode(id: "val_\(name)", name: name, typeName: "void", value: "void")
+        default:
+            let objID = try r.readID(size: idSizes.objectIDSize)
+            if objID == 0 {
+                return VariableNode(id: "null_\(name)", name: name, typeName: fallbackType, value: "null")
+            }
+            return await formatTaggedObject(tag: tag, objectID: objID, name: name)
+        }
+    }
+
+    private func formatTaggedObject(tag: UInt8, objectID: UInt64, name: String) async -> VariableNode {
+        if tag == UInt8(ascii: "s") { // StringReference.Value
+            var w = JDWPWriter()
+            w.writeID(objectID, size: idSizes.objectIDSize)
+            if let rep = try? await sendChecked(set: 10, command: 1, payload: w.data) {
+                var r = JDWPReader(rep.payload)
+                let str = (try? r.readString()) ?? ""
+                return VariableNode(id: "obj:\(objectID)", name: name, typeName: "String", value: "\"\(str)\"")
+            }
+        }
+        if tag == UInt8(ascii: "[") { // ArrayReference.Length
+            var w = JDWPWriter()
+            w.writeID(objectID, size: idSizes.objectIDSize)
+            var len = 0
+            if let rep = try? await sendChecked(set: 13, command: 1, payload: w.data) {
+                var r = JDWPReader(rep.payload)
+                len = Int((try? r.readInt32()) ?? 0)
+            }
+            return VariableNode(id: "arr:\(objectID)", name: name, typeName: "Array[\(len)]", value: "[\(len) elements]", childCount: len)
+        }
+        let typeName = await fetchObjectTypeName(objectID: objectID)
+        return VariableNode(id: "obj:\(objectID)", name: name, typeName: typeName, value: "\(typeName)@\(objectID)", childCount: 1)
+    }
+
+    private func fetchObjectTypeName(objectID: UInt64) async -> String {
+        var w = JDWPWriter()
+        w.writeID(objectID, size: idSizes.objectIDSize)
+        guard let rep = try? await sendChecked(set: 9, command: 1, payload: w.data) else { return "Object" }
+        var r = JDWPReader(rep.payload)
+        _ = try? r.readByte() // refTypeTag
+        guard let typeID = try? r.readID(size: idSizes.referenceTypeIDSize),
+              let sig = await fetchClassSignature(classID: typeID)
+        else { return "Object" }
+        return Self.formatJavaClassName(fromSignature: sig)
+    }
+
+    private func expandObject(objectID: UInt64) async throws -> [VariableNode] {
+        var rtW = JDWPWriter()
+        rtW.writeID(objectID, size: idSizes.objectIDSize)
+        let rtRep = try await sendChecked(set: 9, command: 1, payload: rtW.data)
+        var rtR = JDWPReader(rtRep.payload)
+        _ = try rtR.readByte()
+        let classID = try rtR.readID(size: idSizes.referenceTypeIDSize)
+
+        var fW = JDWPWriter()
+        fW.writeID(classID, size: idSizes.referenceTypeIDSize)
+        let fRep = try await sendChecked(set: 2, command: 4, payload: fW.data) // ReferenceType.Fields
+        var fR = JDWPReader(fRep.payload)
+        let fieldCount = Int(try fR.readInt32())
+
+        struct FieldInfo { let id: UInt64; let name: String; let sig: String }
+        var instanceFields: [FieldInfo] = []
+        for _ in 0..<fieldCount {
+            let fid = try fR.readID(size: idSizes.fieldIDSize)
+            let name = try fR.readString()
+            let sig = try fR.readString()
+            let modBits = try fR.readInt32()
+            if (modBits & 0x0008) == 0 { // non-static
+                instanceFields.append(FieldInfo(id: fid, name: name, sig: sig))
+            }
+        }
+        guard !instanceFields.isEmpty else { return [] }
+
+        var gvW = JDWPWriter()
+        gvW.writeID(objectID, size: idSizes.objectIDSize)
+        gvW.writeInt32(Int32(instanceFields.count))
+        for f in instanceFields {
+            gvW.writeID(f.id, size: idSizes.fieldIDSize)
+        }
+        let gvRep = try await sendChecked(set: 9, command: 2, payload: gvW.data) // ObjectReference.GetValues
+        var gvR = JDWPReader(gvRep.payload)
+        let valCount = Int(try gvR.readInt32())
+        var children: [VariableNode] = []
+        for i in 0..<min(valCount, instanceFields.count) {
+            let f = instanceFields[i]
+            children.append(try await readTaggedValue(from: &gvR, name: f.name, fallbackType: Self.formatJavaType(f.sig)))
+        }
+        return children
+    }
+
+    private func expandArray(objectID: UInt64) async throws -> [VariableNode] {
+        var lenW = JDWPWriter()
+        lenW.writeID(objectID, size: idSizes.objectIDSize)
+        let lenRep = try await sendChecked(set: 13, command: 1, payload: lenW.data)
+        var lenR = JDWPReader(lenRep.payload)
+        let total = Int(try lenR.readInt32())
+        let count = min(total, 64)
+        guard count > 0 else { return [] }
+
+        var gvW = JDWPWriter()
+        gvW.writeID(objectID, size: idSizes.objectIDSize)
+        gvW.writeInt32(0)
+        gvW.writeInt32(Int32(count))
+        let gvRep = try await sendChecked(set: 13, command: 2, payload: gvW.data) // ArrayReference.GetValues
+        var gvR = JDWPReader(gvRep.payload)
+        let elemTag = try gvR.readByte()
+        let elemCount = Int(try gvR.readInt32())
+
+        var children: [VariableNode] = []
+        let isObjectElem = (elemTag == UInt8(ascii: "L") || elemTag == UInt8(ascii: "[") || elemTag == UInt8(ascii: "s"))
+        for idx in 0..<elemCount {
+            if isObjectElem {
+                children.append(try await readTaggedValue(from: &gvR, name: "[\(idx)]", fallbackType: "Object"))
+            } else {
+                // Primitive arrays pack untagged values; synthesize a 1-byte tag + value reader
+                let node = try await readUntaggedPrimitive(tag: elemTag, from: &gvR, name: "[\(idx)]")
+                children.append(node)
+            }
+        }
+        return children
+    }
+
+    private func readUntaggedPrimitive(tag: UInt8, from r: inout JDWPReader, name: String) async throws -> VariableNode {
+        switch tag {
+        case UInt8(ascii: "B"): return VariableNode(id: "elem_\(name)", name: name, typeName: "byte", value: "\(Int8(bitPattern: try r.readByte()))")
+        case UInt8(ascii: "C"): return VariableNode(id: "elem_\(name)", name: name, typeName: "char", value: "\(try r.readUInt16())")
+        case UInt8(ascii: "D"): return VariableNode(id: "elem_\(name)", name: name, typeName: "double", value: "\(Double(bitPattern: try r.readUInt64()))")
+        case UInt8(ascii: "F"): return VariableNode(id: "elem_\(name)", name: name, typeName: "float", value: "\(Float(bitPattern: try r.readUInt32()))")
+        case UInt8(ascii: "I"): return VariableNode(id: "elem_\(name)", name: name, typeName: "int", value: "\(try r.readInt32())")
+        case UInt8(ascii: "J"): return VariableNode(id: "elem_\(name)", name: name, typeName: "long", value: "\(try r.readInt64())")
+        case UInt8(ascii: "S"): return VariableNode(id: "elem_\(name)", name: name, typeName: "short", value: "\(try r.readInt16())")
+        case UInt8(ascii: "Z"): return VariableNode(id: "elem_\(name)", name: name, typeName: "boolean", value: (try r.readByte()) != 0 ? "true" : "false")
+        default: return VariableNode(id: "elem_\(name)", name: name, typeName: "?", value: "?")
+        }
+    }
+
+    // MARK: - JNI Signature & Path Helpers
+
+    public static func formatJavaClassName(fromSignature sig: String) -> String {
+        var s = sig
+        if s.hasPrefix("L") && s.hasSuffix(";") {
+            s.removeFirst()
+            s.removeLast()
+        }
+        return s.replacingOccurrences(of: "/", with: ".")
+    }
+
+    public static func packagePath(fromSignature sig: String) -> String {
+        var s = sig
+        if s.hasPrefix("L") && s.hasSuffix(";") {
+            s.removeFirst()
+            s.removeLast()
+        }
+        if let lastSlash = s.lastIndex(of: "/") {
+            return String(s[..<lastSlash])
+        }
+        return ""
+    }
+
+    public static func formatJavaType(_ sig: String) -> String {
+        switch sig {
+        case "B": return "byte"
+        case "C": return "char"
+        case "D": return "double"
+        case "F": return "float"
+        case "I": return "int"
+        case "J": return "long"
+        case "S": return "short"
+        case "Z": return "boolean"
+        case "V": return "void"
+        default:
+            if sig.hasPrefix("[") {
+                return formatJavaType(String(sig.dropFirst())) + "[]"
+            }
+            return formatJavaClassName(fromSignature: sig)
+        }
+    }
+
+    public static func splitExpressionPath(_ expr: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        for ch in expr {
+            if ch == "." {
+                if !current.isEmpty { out.append(current); current = "" }
+            } else if ch == "[" {
+                if !current.isEmpty { out.append(current); current = "" }
+                current = "["
+            } else if ch == "]" {
+                current.append("]")
+                out.append(current)
+                current = ""
+            } else if !ch.isWhitespace {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { out.append(current) }
+        return out
+    }
+}

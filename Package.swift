@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "BackendMock", targets: ["BackendMock"]),
         .library(name: "BackendGDBMI3", targets: ["BackendGDBMI3"]),
         .library(name: "BackendLLDB", targets: ["BackendLLDB"]),
+        .library(name: "BackendJDWP", targets: ["BackendJDWP"]),
         .library(name: "DebuggerUI", targets: ["DebuggerUI"]),
         .executable(name: "GDBUIApp", targets: ["GDBUIApp"])
     ],
@@ -42,6 +43,13 @@ let package = Package(
             path: "Sources/BackendLLDB"
         ),
 
+        // Java Debug Wire Protocol (JDWP) driver for local/remote JVM debugging
+        .target(
+            name: "BackendJDWP",
+            dependencies: ["DebuggerCore"],
+            path: "Sources/BackendJDWP"
+        ),
+
         // Native macOS SwiftUI shell + AppKit (NSView/CoreText/CoreGraphics) high-density canvases
         .target(
             name: "DebuggerUI",
@@ -57,7 +65,8 @@ let package = Package(
                 "DebuggerUI",
                 "BackendMock",
                 "BackendGDBMI3",
-                "BackendLLDB"
+                "BackendLLDB",
+                "BackendJDWP"
             ],
             path: "Sources/GDBUIApp",
             resources: [
@@ -80,6 +89,11 @@ let package = Package(
             name: "BackendMockTests",
             dependencies: ["BackendMock", "DebuggerCore"],
             path: "Tests/BackendMockTests"
+        ),
+        .testTarget(
+            name: "BackendJDWPTests",
+            dependencies: ["BackendJDWP", "DebuggerCore"],
+            path: "Tests/BackendJDWPTests"
         )
     ]
 )

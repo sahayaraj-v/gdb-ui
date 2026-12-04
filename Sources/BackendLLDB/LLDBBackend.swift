@@ -58,6 +58,7 @@ public actor LLDBBackend: DebuggerBackend {
             id: "lldb-dap",
             displayName: "LLDB (macOS Mach-O / arm64)",
             subtitle: "Debug local Apple Silicon / Intel macOS Mach-O executables via lldb-dap",
+            iconSystemName: "laptopcomputer",
             capabilities: [
                 .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
                 .memoryWrite, .registerWrite, .setNextStatement, .rawConsole
@@ -255,7 +256,9 @@ public actor LLDBBackend: DebuggerBackend {
             targetTitle: title,
             architecture: currentArch,
             initialPC: initialPC,
-            isRemote: false
+            isRemote: false,
+            consolePrompt: "(lldb)",
+            consoleTitle: "LLDB Console"
         )
         eventContinuation.yield(.connected(info))
         return info

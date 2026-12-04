@@ -36,6 +36,7 @@ public actor MockBackend: DebuggerBackend {
             id: "mock",
             displayName: "Mock Kernel Debugger",
             subtitle: "Built-in QEMU AArch64 & x86-64 kernel fixtures (instant UI sandbox)",
+            iconSystemName: "cpu",
             capabilities: [
                 .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
                 .memoryWrite, .registerWrite, .setNextStatement, .rawConsole,

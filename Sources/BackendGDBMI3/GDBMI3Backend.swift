@@ -37,6 +37,7 @@ public actor GDBMI3Backend: DebuggerBackend {
             id: "gdb-mi3",
             displayName: "GDB/MI3 (Remote / Cross / QEMU)",
             subtitle: "Connect to QEMU stubs, gdbserver, OpenOCD, or SSH GDB via MI3",
+            iconSystemName: "network",
             capabilities: [
                 .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
                 .memoryWrite, .registerWrite, .setNextStatement, .rawConsole,

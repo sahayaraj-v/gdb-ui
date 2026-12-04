@@ -497,6 +497,10 @@ public final class DebugStore {
             let info = try await newBackend.connect(config: config)
             sessionInfo = info
             architecture = info.architecture
+            if info.prefersSourceFirst {
+                perspective = .sourceFirst
+                activeBottomTab = .console
+            }
             if let pc = info.initialPC {
                 activePC = pc
                 navigationHistory.push(pc)
@@ -874,31 +878,32 @@ public final class DebugStore {
 
         guard let resolvedValue = value else { return nil }
 
-        // Query variable's memory address (`&expr`) if the backend/target supports it.
+        // Query variable's memory address (`&expr`) and pointer deref (`*expr`) for native targets.
         var varAddress: String? = nil
-        if let addrRes = try? await backend.evaluateExpression("&(\(expression))", frameIndex: selectedFrameIndex) {
-            let rawAddr = addrRes.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rawAddr.isEmpty, !Self.isDebuggerEvalError(rawAddr) {
-                varAddress = Self.extractHexAddress(from: rawAddr)
-            }
-        }
-
-        // If the value is a non-null pointer address, also query the value stored at that address (`*expr`).
         var derefValue: String? = nil
-        let mayBePointer: Bool = {
-            if let t = typeName {
-                return t.contains("*") || t.contains("[")
+        if architecture != .jvm {
+            if let addrRes = try? await backend.evaluateExpression("&(\(expression))", frameIndex: selectedFrameIndex) {
+                let rawAddr = addrRes.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawAddr.isEmpty, !Self.isDebuggerEvalError(rawAddr) {
+                    varAddress = Self.extractHexAddress(from: rawAddr)
+                }
             }
-            return true
-        }()
-        if mayBePointer,
-           let ptrHex = Self.extractLeadingHexAddress(from: resolvedValue),
-           let parsedAddr = Address(hexString: ptrHex),
-           parsedAddr.rawValue != 0,
-           let derefRes = try? await backend.evaluateExpression("*(\(expression))", frameIndex: selectedFrameIndex) {
-            let trimmedDeref = derefRes.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedDeref.isEmpty, !Self.isDebuggerEvalError(trimmedDeref) {
-                derefValue = trimmedDeref
+
+            let mayBePointer: Bool = {
+                if let t = typeName {
+                    return t.contains("*") || t.contains("[")
+                }
+                return true
+            }()
+            if mayBePointer,
+               let ptrHex = Self.extractLeadingHexAddress(from: resolvedValue),
+               let parsedAddr = Address(hexString: ptrHex),
+               parsedAddr.rawValue != 0,
+               let derefRes = try? await backend.evaluateExpression("*(\(expression))", frameIndex: selectedFrameIndex) {
+                let trimmedDeref = derefRes.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedDeref.isEmpty, !Self.isDebuggerEvalError(trimmedDeref) {
+                    derefValue = trimmedDeref
+                }
             }
         }
 
@@ -947,7 +952,7 @@ public final class DebugStore {
     public func executeConsole(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let prompt = (sessionInfo?.backendID == "lldb-dap") ? "(lldb)" : "(gdb)"
+        let prompt = sessionInfo?.consolePrompt ?? "(gdb)"
         appendConsole(.debugger, "\(prompt) \(trimmed)\n")
         runBackendAction { backend in
             let out = try await backend.executeConsoleCommand(trimmed)

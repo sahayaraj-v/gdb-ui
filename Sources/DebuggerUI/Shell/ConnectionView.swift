@@ -198,6 +198,10 @@ public struct BackendConnectionForm: View {
                                 config.transport = .mockFixture
                             } else if desc.id == "lldb-dap" {
                                 config.transport = .localProcess
+                            } else if desc.id == "jdwp" {
+                                config.transport = .remoteTCP
+                                if config.port == 1234 { config.port = 5005 }
+                                config.architecture = .jvm
                             } else if config.transport == .mockFixture || config.transport == .localProcess {
                                 config.transport = .remoteTCP
                             }
@@ -205,7 +209,7 @@ public struct BackendConnectionForm: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Image(systemName: desc.id == "mock" ? "testtube.2" : (desc.id == "lldb-dap" ? "apple.terminal" : "network"))
+                                    Image(systemName: desc.iconSystemName)
                                         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                                     Text(desc.displayName)
                                         .font(.system(size: 13, weight: .semibold))
@@ -250,6 +254,29 @@ public struct BackendConnectionForm: View {
                             config.architecture = (newValue == "x86_64-kernel-paging") ? .x86_64 : .aarch64
                             store.lastTestResult = nil
                         }
+                    } else if config.backendID == "jdwp" {
+                        HStack {
+                            TextField("JVM Host", text: $config.host)
+                                .font(.system(size: 12, design: .monospaced))
+                            TextField("JDWP Port", value: $config.port, format: .number)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(width: 100)
+                        }
+
+                        HStack(spacing: 6) {
+                            TextField("Java Source Root (e.g. /path/to/project/src)", text: $config.workingDirectory)
+                                .font(.system(size: 12, design: .monospaced))
+                            Button("Browse…") {
+                                if let chosen = pickDirectory(title: "Select Java Source Folder") {
+                                    config.workingDirectory = chosen
+                                }
+                            }
+                        }
+
+                        Text("Start target JVM with: java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:\(config.port) Main")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     } else if config.backendID == "lldb-dap" {
                         HStack(spacing: 6) {
                             TextField("Mach-O Executable (e.g. /path/to/hello)", text: $config.executablePath)

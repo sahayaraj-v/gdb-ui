@@ -146,6 +146,14 @@ public enum BranchAnalyzer {
             } else {
                 kind = nil
             }
+        case .jvm:
+            if mn == "goto" || mn == "goto_w" || mn == "jsr" || mn == "jsr_w" {
+                kind = .unconditional
+            } else if mn.hasPrefix("if") {
+                kind = .conditional
+            } else {
+                kind = nil
+            }
         default:
             if mn == "j" || mn == "jmp" || mn == "b" {
                 kind = .unconditional
