@@ -1041,3 +1041,47 @@ public enum LogPrettyFormatter {
         return out
     }
 }
+
+public extension LogPrettyFormatter {
+    /// Formats a structured `WireTraceRecord` directly without string prefix sniffing.
+    static func formatWireTrace(
+        _ trace: WireTraceRecord,
+        prettyPrint: Bool = true
+    ) -> [StyledLogSpan] {
+        let dir = trace.direction.rawValue
+        let mappedDir = (dir == "ERR") ? "!!!" : dir
+        switch trace.wireProtocol {
+        case .gdbMI3:
+            return formatMI3(
+                direction: mappedDir,
+                line: trace.rawPayload,
+                timestamp: trace.timestamp,
+                prettyPrint: prettyPrint
+            )
+        case .lldbDAP:
+            return formatDAP(
+                direction: mappedDir,
+                payload: trace.rawPayload,
+                timestamp: trace.timestamp,
+                prettyPrint: prettyPrint
+            )
+        case .jdwp:
+            return formatJDWP(
+                direction: mappedDir,
+                payload: trace.rawPayload,
+                timestamp: trace.timestamp,
+                prettyPrint: prettyPrint
+            )
+        case .mock, .custom:
+            var spans: [StyledLogSpan] = [
+                StyledLogSpan(formatTimestamp(trace.timestamp) + " ", kind: .timestamp),
+                StyledLogSpan("[\(trace.wireProtocol.rawValue)]", kind: .badgeSystem),
+                StyledLogSpan(" ", kind: .plain),
+                StyledLogSpan(dir, kind: trace.direction == .outbound ? .directionOut : (trace.direction == .inbound ? .directionIn : .directionErr)),
+                StyledLogSpan(" ", kind: .plain)
+            ]
+            spans.append(StyledLogSpan(trace.summary.isEmpty ? trace.rawPayload : "\(trace.summary) \(trace.rawPayload)", kind: .plain))
+            return spans
+        }
+    }
+}

@@ -183,16 +183,24 @@ final class JDWPIntegrationTests: XCTestCase {
                 // 4. Test *0x... bytecode address breakpoint from disassembly items.
                 let frames = try await backend.fetchStackFrames(threadID: nil, range: 0..<4)
                 let currentPC = try XCTUnwrap(frames.first?.address)
-                let disasm = try await backend.disassemble(
+                let payload = try await backend.disassembleRaw(
                     range: .aroundAddress(currentPC, bytesBefore: 0, bytesAfter: 64),
-                    mode: .assemblyOnly
+                    mode: .assemblyOnly,
+                    syntax: .intel
                 )
-                let nextBytecodeAddr = disasm.compactMap { item -> Address? in
-                    if case .instruction(let ins) = item.kind, ins.address.rawValue > currentPC.rawValue {
-                        return ins.address
-                    }
-                    return nil
-                }.first
+                guard case .bytecode(let scopeID, let methodName, let sourceFile, let rawBytes, let lineByBCI) = payload else {
+                    return XCTFail("Expected .bytecode payload from JDWPBackend")
+                }
+                let decoded = JVMBytecodeDecoder.decode(
+                    bytes: rawBytes,
+                    scopeID: scopeID,
+                    methodName: methodName,
+                    sourceFile: sourceFile,
+                    lineByBCI: lineByBCI
+                )
+                let nextBytecodeAddr = decoded.first(where: {
+                    $0.address.rawValue > currentPC.rawValue
+                })?.address
                 if let addr = nextBytecodeAddr {
                     let addrBP = try await backend.addBreakpoint(BreakpointSpec(location: "*\(addr.shortHex)"))
                     XCTAssertEqual(addrBP.address, addr)
@@ -413,19 +421,25 @@ final class JDWPIntegrationTests: XCTestCase {
 
                 // 2. Disassemble outerCalc and runToAddress on the BP_OUTER_STORE line bytecode
                 let outerPC = try XCTUnwrap(outerFrames.first?.address)
-                let disasm = try await backend.disassemble(
+                let payload = try await backend.disassembleRaw(
                     range: .aroundAddress(outerPC, bytesBefore: 0, bytesAfter: 64),
-                    mode: .assemblyOnly
+                    mode: .assemblyOnly,
+                    syntax: .intel
+                )
+                guard case .bytecode(let scopeID, let methodName, let sourceFile, let rawBytes, let lineByBCI) = payload else {
+                    return XCTFail("Expected .bytecode payload from JDWPBackend")
+                }
+                let decoded = JVMBytecodeDecoder.decode(
+                    bytes: rawBytes,
+                    scopeID: scopeID,
+                    methodName: methodName,
+                    sourceFile: sourceFile,
+                    lineByBCI: lineByBCI
                 )
                 let storeAddr = try XCTUnwrap(
-                    disasm.compactMap { item -> Address? in
-                        if case .instruction(let ins) = item.kind,
-                           ins.sourceLine == outerStoreLine,
-                           ins.address.rawValue > outerPC.rawValue {
-                            return ins.address
-                        }
-                        return nil
-                    }.first,
+                    decoded.first(where: {
+                        $0.sourceLine == outerStoreLine && $0.address.rawValue > outerPC.rawValue
+                    })?.address,
                     "Missing bytecode instruction for BP_OUTER_STORE line \(outerStoreLine)"
                 )
 
@@ -537,7 +551,7 @@ final class JDWPIntegrationTests: XCTestCase {
         )
         defer { target.stop() }
 
-        let registry = BackendRegistry()
+        let registry = DriverRegistry()
         registry.register(JDWPBackend.descriptor)
         let store = DebugStore(registry: registry)
         store.sourceSearchRoots = []
@@ -668,7 +682,7 @@ final class JDWPIntegrationTests: XCTestCase {
         )
         defer { target.stop() }
 
-        let registry = BackendRegistry()
+        let registry = DriverRegistry()
         registry.register(JDWPBackend.descriptor)
         let store = DebugStore(registry: registry)
         store.sourceSearchRoots = []

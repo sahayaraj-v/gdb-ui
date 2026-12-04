@@ -65,7 +65,7 @@ public enum BreakpointKind: String, Codable, Sendable, CaseIterable, Identifiabl
     public var id: String { rawValue }
 }
 
-public struct BreakpointSpec: Sendable, Equatable {
+public struct BreakpointSpec: Codable, Sendable, Equatable {
     public let kind: BreakpointKind
     public let location: String              // e.g. "main.c:42", "*0xffff800000100000", "kmain", or watch expr
     public let condition: String?
@@ -87,7 +87,7 @@ public struct BreakpointSpec: Sendable, Equatable {
     }
 }
 
-public struct Breakpoint: Identifiable, Hashable, Sendable {
+public struct Breakpoint: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let kind: BreakpointKind
     public let address: Address?
@@ -98,6 +98,10 @@ public struct Breakpoint: Identifiable, Hashable, Sendable {
     public var condition: String?
     public var hitCount: Int
     public var logMessage: String?
+    public var isResolved: Bool
+    public var isPending: Bool
+    public var statusReason: String?
+    public var isClientEvaluated: Bool
 
     public init(
         id: String,
@@ -109,7 +113,11 @@ public struct Breakpoint: Identifiable, Hashable, Sendable {
         enabled: Bool = true,
         condition: String? = nil,
         hitCount: Int = 0,
-        logMessage: String? = nil
+        logMessage: String? = nil,
+        isResolved: Bool? = nil,
+        isPending: Bool = false,
+        statusReason: String? = nil,
+        isClientEvaluated: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -121,10 +129,14 @@ public struct Breakpoint: Identifiable, Hashable, Sendable {
         self.condition = condition
         self.hitCount = hitCount
         self.logMessage = logMessage
+        self.isResolved = isResolved ?? (!isPending && (address != nil || location != nil))
+        self.isPending = isPending
+        self.statusReason = statusReason
+        self.isClientEvaluated = isClientEvaluated
     }
 }
 
-public struct ThreadInfo: Identifiable, Hashable, Sendable {
+public struct ThreadInfo: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let name: String
     public let targetID: String
@@ -155,10 +167,11 @@ public struct ThreadInfo: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct StackFrame: Identifiable, Hashable, Sendable {
+public struct StackFrame: Identifiable, Hashable, Codable, Sendable {
     public var id: Int { level }
     public let level: Int
     public let address: Address
+    public let codeLocation: CodeLocation
     public let functionName: String
     public let location: SourceLocation?
     public let architecture: TargetArchitecture?
@@ -166,19 +179,21 @@ public struct StackFrame: Identifiable, Hashable, Sendable {
     public init(
         level: Int,
         address: Address,
+        codeLocation: CodeLocation? = nil,
         functionName: String,
         location: SourceLocation? = nil,
         architecture: TargetArchitecture? = nil
     ) {
         self.level = level
         self.address = address
+        self.codeLocation = codeLocation ?? .virtualAddress(address)
         self.functionName = functionName
         self.location = location
         self.architecture = architecture
     }
 }
 
-public struct MemoryChunk: Hashable, Sendable {
+public struct MemoryChunk: Hashable, Codable, Sendable {
     public let address: Address
     public let space: MemorySpace
     public let bytes: Data
@@ -192,7 +207,7 @@ public struct MemoryChunk: Hashable, Sendable {
     }
 }
 
-public struct MemoryPermissions: OptionSet, Hashable, Sendable {
+public struct MemoryPermissions: OptionSet, Hashable, Codable, Sendable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
 
@@ -205,7 +220,7 @@ public struct MemoryPermissions: OptionSet, Hashable, Sendable {
     }
 }
 
-public struct MemoryRegion: Identifiable, Hashable, Sendable {
+public struct MemoryRegion: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let start: Address
     public let end: Address
@@ -233,7 +248,7 @@ public struct MemoryRegion: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct VariableNode: Identifiable, Hashable, Sendable {
+public struct VariableNode: Identifiable, Hashable, Codable, Sendable {
     public let id: String            // backend variable handle or scoped path
     public let name: String
     public let expression: String
@@ -241,6 +256,8 @@ public struct VariableNode: Identifiable, Hashable, Sendable {
     public var value: String
     public let childCount: Int
     public var children: [VariableNode]?
+    public var isChanged: Bool
+    public var isExpanded: Bool
 
     public init(
         id: String,
@@ -249,7 +266,9 @@ public struct VariableNode: Identifiable, Hashable, Sendable {
         typeName: String,
         value: String,
         childCount: Int = 0,
-        children: [VariableNode]? = nil
+        children: [VariableNode]? = nil,
+        isChanged: Bool = false,
+        isExpanded: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -258,12 +277,14 @@ public struct VariableNode: Identifiable, Hashable, Sendable {
         self.value = value
         self.childCount = childCount
         self.children = children
+        self.isChanged = isChanged
+        self.isExpanded = isExpanded
     }
 
     public var isExpandable: Bool { childCount > 0 || !(children?.isEmpty ?? true) }
 }
 
-public struct VariableDelta: Hashable, Sendable {
+public struct VariableDelta: Hashable, Codable, Sendable {
     public let id: String
     public let newValue: String
 
@@ -273,7 +294,7 @@ public struct VariableDelta: Hashable, Sendable {
     }
 }
 
-public struct EvalResult: Hashable, Sendable {
+public struct EvalResult: Hashable, Codable, Sendable {
     public let expression: String
     public let value: String
     public let typeName: String?
@@ -295,7 +316,7 @@ public struct EvalResult: Hashable, Sendable {
     }
 }
 
-public enum StopReason: String, Sendable, Equatable {
+public enum StopReason: String, Codable, Sendable, Equatable {
     case breakpointHit = "Breakpoint"
     case watchpointTrigger = "Watchpoint"
     case endSteppingRange = "Step Complete"
@@ -306,9 +327,10 @@ public enum StopReason: String, Sendable, Equatable {
     case unknown = "Stopped"
 }
 
-public struct StopInfo: Hashable, Sendable {
+public struct StopInfo: Hashable, Codable, Sendable {
     public let reason: StopReason
     public let address: Address?
+    public let codeLocation: CodeLocation?
     public let threadID: String?
     public let location: SourceLocation?
     public let functionName: String?
@@ -319,6 +341,7 @@ public struct StopInfo: Hashable, Sendable {
     public init(
         reason: StopReason,
         address: Address? = nil,
+        codeLocation: CodeLocation? = nil,
         threadID: String? = nil,
         location: SourceLocation? = nil,
         functionName: String? = nil,
@@ -328,6 +351,7 @@ public struct StopInfo: Hashable, Sendable {
     ) {
         self.reason = reason
         self.address = address
+        self.codeLocation = codeLocation ?? address.map { .virtualAddress($0) }
         self.threadID = threadID
         self.location = location
         self.functionName = functionName

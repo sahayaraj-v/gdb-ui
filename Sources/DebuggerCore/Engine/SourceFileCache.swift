@@ -10,13 +10,13 @@ public actor SourceFileCache {
         for fullPath: String,
         relativeFile: String? = nil,
         searchRoots: [String] = [],
-        backend: (any DebuggerBackend)?
+        driver: (any DebuggerDriver)? = nil
     ) async -> (resolvedPath: String, lines: [String])? {
         if let cached = cache[fullPath] {
             return cached
         }
 
-        // 1. Check exact paths on local disk FIRST (fast, zero GDB round-trip)
+        // 1. Check exact paths on local disk FIRST (fast, zero driver round-trip)
         let fm = FileManager.default
         for direct in [fullPath, relativeFile].compactMap({ $0 }) where !direct.isEmpty {
             if fm.fileExists(atPath: direct),
@@ -45,14 +45,14 @@ public actor SourceFileCache {
             }
         }
 
-        // 3. Fallback to backend-provided virtual source (Mock fixtures or SSH/remote GDB `list`)
-        if let virtual = await backend?.fetchVirtualSource(path: fullPath) {
+        // 3. Fallback to driver-provided virtual source (Mock fixtures or SSH/remote GDB `list`)
+        if let virtual = await driver?.fetchVirtualSource(path: fullPath) {
             let entry = (fullPath, virtual.components(separatedBy: .newlines))
             cache[fullPath] = entry
             return entry
         }
         if let rel = relativeFile, rel != fullPath,
-           let virtual = await backend?.fetchVirtualSource(path: rel) {
+           let virtual = await driver?.fetchVirtualSource(path: rel) {
             let entry = (rel, virtual.components(separatedBy: .newlines))
             cache[fullPath] = entry
             return entry

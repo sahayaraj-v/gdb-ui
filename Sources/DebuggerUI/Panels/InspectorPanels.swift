@@ -279,7 +279,7 @@ public struct LocalsAndWatchesPanel: View {
 
     @ViewBuilder
     private func variableRow(_ node: VariableNode, isWatch: Bool) -> some View {
-        let isChanged = store.changedVariableNames.contains(node.name)
+        let isChanged = node.isChanged || store.changedVariableNames.contains(node.id) || store.changedVariableNames.contains(node.name)
         HStack(spacing: 6) {
             if node.childCount > 0 && node.children == nil {
                 Button {
@@ -351,7 +351,7 @@ public struct CallStackAndCoresPanel: View {
 
             List {
                 if !store.threads.isEmpty {
-                    Section("Threads / QEMU vCPUs") {
+                    Section("Threads / Execution Units") {
                         ForEach(store.threads) { thread in
                             HStack {
                                 Image(systemName: thread.isCurrent ? "cpu.fill" : "cpu")
@@ -499,19 +499,21 @@ public struct BreakpointsPanel: View {
 
     public init(store: DebugStore) {
         self.store = store
-        let defaultKind: BreakpointKind = store.capabilities.contains(.hardwareBreakpoints) ? .hardware : .software
+        let defaultKind: BreakpointKind = store.capabilities.supportsHardwareBreakpoints ? .hardware : .software
         _newKind = State(initialValue: defaultKind)
     }
 
     private var availableKinds: [BreakpointKind] {
         var kinds: [BreakpointKind] = [.software]
-        if store.capabilities.contains(.hardwareBreakpoints) {
+        if store.capabilities.supportsHardwareBreakpoints {
             kinds.append(.hardware)
         }
-        if store.capabilities.contains(.hardwareWatchpoints) {
+        if store.capabilities.supportsWatchpoints {
             kinds.append(contentsOf: [.watchWrite, .watchRead, .watchAccess])
         }
-        kinds.append(.logpoint)
+        if store.capabilities.supportsLogpoints {
+            kinds.append(.logpoint)
+        }
         return kinds
     }
 
@@ -568,6 +570,17 @@ public struct BreakpointsPanel: View {
                         .background(bp.kind == .hardware ? Color.purple.opacity(0.2) : Color.red.opacity(0.2))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
 
+                    if bp.isPending {
+                        Text("PENDING")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.yellow.opacity(0.22))
+                            .foregroundStyle(.yellow)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .help(bp.statusReason ?? "Waiting for target class/module load")
+                    }
+
                     Text(bp.symbol ?? bp.originalLocation)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
 
@@ -577,7 +590,7 @@ public struct BreakpointsPanel: View {
                             .foregroundStyle(.secondary)
                     }
                     if let cond = bp.condition, !cond.isEmpty {
-                        Text("if \(cond)")
+                        Text(bp.isClientEvaluated ? "if [client] \(cond)" : "if \(cond)")
                             .font(.system(size: 10.5, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -614,7 +627,7 @@ public struct BreakpointsPanel: View {
         }
         .onChange(of: store.capabilities) { _, newCaps in
             if !availableKinds.contains(newKind) {
-                newKind = newCaps.contains(.hardwareBreakpoints) ? .hardware : .software
+                newKind = newCaps.supportsHardwareBreakpoints ? .hardware : .software
             }
         }
         .popover(item: $editingConditionBP) { bp in
@@ -702,7 +715,7 @@ public struct MemoryMapPanel: View {
     }
 }
 
-// MARK: - Console & QEMU Monitor Panel
+// MARK: - Console & Secondary Console Panel
 
 public struct ConsolePanel: View {
     private enum StreamFilter: String, CaseIterable, Identifiable {
@@ -725,12 +738,14 @@ public struct ConsolePanel: View {
     }
 
     private var consolePrompt: String {
-        if isMonitorMode { return "(qemu)" }
-        return store.sessionInfo?.consolePrompt ?? "(gdb)"
+        if isMonitorMode, let sec = store.capabilities.secondaryConsole {
+            return sec.prompt
+        }
+        return store.capabilities.consolePrompt
     }
 
     private var consoleTitle: String {
-        store.sessionInfo?.consoleTitle ?? "Debugger Console"
+        store.capabilities.consoleTitle
     }
 
     private var filteredLines: [ConsoleLine] {
@@ -749,10 +764,10 @@ public struct ConsolePanel: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if store.capabilities.contains(.monitorCommands) {
+                if let sec = store.capabilities.secondaryConsole {
                     Picker("", selection: $isMonitorMode) {
                         Text(consoleTitle).tag(false)
-                        Text("QEMU Monitor").tag(true)
+                        Text(sec.title).tag(true)
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 220)
@@ -769,16 +784,12 @@ public struct ConsolePanel: View {
                 .pickerStyle(.segmented)
                 .frame(width: 260)
 
-                if store.capabilities.contains(.monitorCommands) {
-                    Button("info mem") { store.executeMonitor("info mem") }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("info registers") { store.executeMonitor("info registers") }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("system_reset") { store.executeMonitor("system_reset") }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                if let sec = store.capabilities.secondaryConsole {
+                    ForEach(sec.quickCommands, id: \.self) { cmd in
+                        Button(cmd) { store.executeSecondaryConsole(cmd) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
                 }
                 Spacer()
                 Toggle("Pretty", isOn: $prettyPrint)
@@ -827,7 +838,7 @@ public struct ConsolePanel: View {
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundStyle(isMonitorMode ? Color.purple : Color.accentColor)
                 TextField(
-                    isMonitorMode ? "Enter QEMU monitor command…" : "Enter \(consoleTitle) command…",
+                    isMonitorMode ? (store.capabilities.secondaryConsole?.placeholder ?? "Enter command…") : "Enter \(consoleTitle) command…",
                     text: $input
                 )
                     .textFieldStyle(.plain)
@@ -843,7 +854,7 @@ public struct ConsolePanel: View {
         let cmd = input
         input = ""
         if isMonitorMode {
-            store.executeMonitor(cmd)
+            store.executeSecondaryConsole(cmd)
         } else {
             store.executeConsole(cmd)
         }

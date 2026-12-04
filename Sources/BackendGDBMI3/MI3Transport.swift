@@ -42,6 +42,8 @@ public actor MI3Transport {
 
     private let recordContinuation: AsyncStream<MI3Record>.Continuation
     public nonisolated let records: AsyncStream<MI3Record>
+    private let wireTraceContinuation: AsyncStream<WireTraceRecord>.Continuation
+    public nonisolated let wireTraces: AsyncStream<WireTraceRecord>
 
     public init(logTraffic: Bool = true) {
         self.logTraffic = logTraffic
@@ -50,6 +52,12 @@ public actor MI3Transport {
             cont = continuation
         }
         self.recordContinuation = cont
+
+        var wireCont: AsyncStream<WireTraceRecord>.Continuation!
+        self.wireTraces = AsyncStream<WireTraceRecord> { continuation in
+            wireCont = continuation
+        }
+        self.wireTraceContinuation = wireCont
     }
 
     public func start(executable: String, arguments: [String], workingDirectory: String?) throws {
@@ -240,6 +248,7 @@ public actor MI3Transport {
         case .consoleStream(let text):
             if captureActiveConsole {
                 captureBuffer.append(text)
+                return
             }
             recordContinuation.yield(record)
         case .prompt:
@@ -289,7 +298,14 @@ public actor MI3Transport {
         guard logTraffic else { return }
         let clean = line.trimmingCharacters(in: .newlines)
         guard !clean.isEmpty else { return }
-        recordContinuation.yield(.logStream("[MI3 \(direction)] \(clean)\n"))
+        let dir: WireDirection = (direction == ">>>") ? .outbound : ((direction == "<<<") ? .inbound : .error)
+        let summary = clean.count > 120 ? String(clean.prefix(120)) + "…" : clean
+        wireTraceContinuation.yield(WireTraceRecord(
+            wireProtocol: .gdbMI3,
+            direction: dir,
+            summary: summary,
+            rawPayload: clean
+        ))
         let preview = clean.count > 4_000 ? String(clean.prefix(4_000)) + " … [truncated]" : clean
         Task.detached(priority: .utility) {
             let spans = LogPrettyFormatter.formatMI3(direction: direction, line: preview)

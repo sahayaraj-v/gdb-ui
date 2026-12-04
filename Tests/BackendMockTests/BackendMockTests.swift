@@ -14,11 +14,15 @@ final class BackendMockTests: XCTestCase {
         XCTAssertEqual(info.architecture, .aarch64)
         XCTAssertNotNil(info.initialPC)
 
-        let disasm = try await backend.disassemble(
+        let payload = try await backend.disassembleRaw(
             range: .aroundAddress(info.initialPC!, bytesBefore: 32, bytesAfter: 64),
-            mode: .mixedSourceAndAssembly
+            mode: .mixedSourceAndAssembly,
+            syntax: .intel
         )
-        XCTAssertFalse(disasm.isEmpty)
+        guard case .native(let instructions) = payload else {
+            return XCTFail("Expected native disassembly payload from MockBackend")
+        }
+        XCTAssertFalse(instructions.isEmpty)
 
         let regsBefore = try await backend.fetchRegisters(threadID: nil, frameIndex: 0)
         try await backend.stepOver(granularity: .instruction)
@@ -27,7 +31,7 @@ final class BackendMockTests: XCTestCase {
         let changed = DiffEngine.changedRegisters(previous: regsBefore, current: regsAfter)
         XCTAssertTrue(changed.contains("pc"))
 
-        let memOut = try await backend.executeMonitorCommand("info mem")
+        let memOut = try await backend.executeSecondaryCommand("info mem")
         XCTAssertTrue(memOut.contains("ffff800000100000"))
 
         let probe = await backend.testConnection(config: TargetConnectionConfig(

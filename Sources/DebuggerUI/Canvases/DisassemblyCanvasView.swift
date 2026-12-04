@@ -921,7 +921,7 @@ final class DisassemblyNSView: NSView {
             menu.addItem(followItem)
         }
 
-        if onFollowInHex != nil {
+        if onFollowInHex != nil && ins.location.isVirtualAddress {
             let hexItem = NSMenuItem(
                 title: "Inspect in Hex Dump (\(ins.address.shortHex))",
                 action: #selector(contextInspectHex),

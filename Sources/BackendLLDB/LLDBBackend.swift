@@ -1,28 +1,112 @@
 import Foundation
 import DebuggerCore
 
-/// Production LLDB backend (via `lldb-dap`) for native macOS Mach-O arm64 & x86_64 executables.
-public actor LLDBBackend: DebuggerBackend {
+/// Production LLDB driver (via `lldb-dap`) for native macOS Mach-O / ELF executables.
+public actor LLDBBackend: DebuggerDriver {
     public nonisolated let id: String = "lldb-dap"
     public nonisolated let displayName: String = "LLDB (macOS Mach-O / arm64)"
-    public nonisolated let capabilities: BackendCapabilities = [
-        .hardwareBreakpoints,
-        .hardwareWatchpoints,
-        .addressBreakpoints,
-        .mixedDisassembly,
-        .registers,
-        .memoryRead,
-        .memoryWrite,
-        .registerWrite,
-        .setNextStatement,
-        .rawConsole
-    ]
 
-    public nonisolated let events: AsyncStream<DebugEvent>
-    private let eventContinuation: AsyncStream<DebugEvent>.Continuation
+    public nonisolated let profile: AdapterDriverProfile = AdapterDriverProfile(
+        id: "lldb-dap",
+        displayName: "LLDB (macOS Mach-O / ELF)",
+        subtitle: "Debug local Apple Silicon / Intel executables via lldb-dap",
+        iconSystemName: "laptopcomputer",
+        supportsTestConnection: true,
+        defaultTransport: .localProcess,
+        supportedTransports: [
+            TransportPreset(transport: .localProcess, label: "Local Executable")
+        ],
+        fields: [
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.lldbBinaryPath,
+                label: "lldb-dap Binary",
+                kind: .executablePath,
+                section: "Debugger Binary",
+                placeholder: LLDBPathDetector.defaultPath(),
+                defaultValue: .string(LLDBPathDetector.defaultPath()),
+                detectedCandidates: LLDBPathDetector.discoverInstalledBinaries()
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.architecture,
+                label: "Architecture",
+                kind: .picker,
+                section: "Target",
+                defaultValue: .string(TargetArchitecture.aarch64.rawValue),
+                options: TargetArchitecture.allCases.filter { $0 != .jvm }.map {
+                    ConfigFieldOption(value: $0.rawValue, label: $0.displayName)
+                }
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.executablePath,
+                label: "Executable Binary",
+                kind: .filePath,
+                section: "Program",
+                placeholder: "/path/to/program"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.executableArgs,
+                label: "Program Arguments",
+                kind: .text,
+                section: "Program",
+                placeholder: "arg1 arg2"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.workingDirectory,
+                label: "Working Directory",
+                kind: .directoryPath,
+                section: "Program",
+                placeholder: "/path/to/cwd"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.symbolFilePath,
+                label: "Debug Symbol File (dSYM / Optional)",
+                kind: .filePath,
+                section: "Program",
+                placeholder: "/path/to/program.dSYM"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.stopOnEntry,
+                label: "Stop on Entry",
+                kind: .toggle,
+                section: "Program",
+                defaultValue: .bool(true)
+            )
+        ]
+    )
+
+    public nonisolated let capabilities: DriverCapabilities = DriverCapabilities(
+        supportsStepInstruction: true,
+        supportsReadMemory: true,
+        supportsWriteMemory: true,
+        supportsPhysicalMemory: false,
+        supportsHardwareBreakpoints: false,
+        supportsWatchpoints: true,
+        supportsNativeConditions: true,
+        supportsNativeHitCount: true,
+        supportsDisassembly: true,
+        supportsRegisters: true,
+        supportsReverseExecution: false,
+        supportsLiveEvaluation: true,
+        supportsRuntimeReset: false,
+        supportsDynamicArchitectureSwitch: false,
+        supportsSymbolRelocation: true,
+        supportsSetNextStatement: true,
+        supportsClassPrepareEvents: false,
+        prefersSourceFilesBrowser: false,
+        usesBytecodeAddressing: false,
+        supportsBreakpointLocations: true,
+        breakpointModel: .declarativeBuckets,
+        defaultDisassemblySyntax: .intel,
+        consolePrompt: "(lldb)",
+        consoleTitle: "LLDB Console"
+    )
+
+    public nonisolated let events: AsyncStream<DriverEvent>
+    private let eventContinuation: AsyncStream<DriverEvent>.Continuation
 
     private let transport = DAPTransport()
     private var eventPumpTask: Task<Void, Never>?
+    private var wirePumpTask: Task<Void, Never>?
     private var isConnected = false
     private var isConnecting = false
     private var hasExited = false
@@ -37,7 +121,7 @@ public actor LLDBBackend: DebuggerBackend {
     private var firstStopWaiter: CheckedContinuation<StopInfo?, Never>?
     private var lastStopInfo: StopInfo?
 
-    // Managed breakpoints synced to DAP's per-source / function / instruction APIs
+    // Managed breakpoints used when direct imperative calls target the driver
     private struct ManagedBreakpoint {
         var id: String
         var kind: BreakpointKind
@@ -58,26 +142,19 @@ public actor LLDBBackend: DebuggerBackend {
     private var nextLocalBPID: Int = 1
     private var activeWatches: [String: String] = [:] // id -> expression
 
-    public static var descriptor: BackendDescriptor {
-        BackendDescriptor(
-            id: "lldb-dap",
-            displayName: "LLDB (macOS Mach-O / arm64)",
-            subtitle: "Debug local Apple Silicon / Intel macOS Mach-O executables via lldb-dap",
-            iconSystemName: "laptopcomputer",
-            connectionForm: .lldbLocal,
-            defaultConfig: TargetConnectionConfig(backendID: "lldb-dap", transport: .localProcess, architecture: .aarch64),
-            usesNativeBinarySourceRoots: true,
-            capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
-                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement, .rawConsole
-            ],
-            factory: { LLDBBackend() }
-        )
+    public static var descriptor: DriverDescriptor {
+        let sample = LLDBBackend()
+        return DriverDescriptor(
+            profile: sample.profile,
+            capabilities: sample.capabilities
+        ) {
+            LLDBBackend()
+        }
     }
 
     public init() {
-        var cont: AsyncStream<DebugEvent>.Continuation!
-        self.events = AsyncStream<DebugEvent> { continuation in
+        var cont: AsyncStream<DriverEvent>.Continuation!
+        self.events = AsyncStream<DriverEvent> { continuation in
             cont = continuation
         }
         self.eventContinuation = cont
@@ -269,7 +346,6 @@ public actor LLDBBackend: DebuggerBackend {
             consolePrompt: "(lldb)",
             consoleTitle: "LLDB Console"
         )
-        eventContinuation.yield(.connected(info))
         return info
     }
 
@@ -281,6 +357,8 @@ public actor LLDBBackend: DebuggerBackend {
         }
         eventPumpTask?.cancel()
         eventPumpTask = nil
+        wirePumpTask?.cancel()
+        wirePumpTask = nil
         await transport.stop()
         isConnected = false
         hasExited = false
@@ -300,7 +378,7 @@ public actor LLDBBackend: DebuggerBackend {
         }
         _ = try await executeConsoleCommand(cmd)
         let name = (path as NSString).lastPathComponent
-        eventContinuation.yield(.symbolsLoaded(SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)))
+        eventContinuation.yield(.modulesChanged([SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)]))
     }
 
     public func setArchitecture(_ arch: TargetArchitecture) async throws {
@@ -319,7 +397,7 @@ public actor LLDBBackend: DebuggerBackend {
             throw BackendError.commandFailed(command: "continue", message: resp.errorMessage)
         }
         if !hasExited {
-            eventContinuation.yield(.running(threadID: String(currentThreadID)))
+            eventContinuation.yield(.running)
         }
     }
 
@@ -488,6 +566,144 @@ public actor LLDBBackend: DebuggerBackend {
         managedBreakpoints.map(toPublicBreakpoint)
     }
 
+    public func syncSourceBreakpoints(file: String, specs: [BreakpointSpec]) async throws -> [Breakpoint] {
+        let stdPath = URL(fileURLWithPath: file).standardizedFileURL.path
+        let dapBPs: [DAPValue] = specs.compactMap { spec in
+            guard let colon = spec.location.lastIndex(of: ":"),
+                  let line = Int(spec.location[spec.location.index(after: colon)...])
+            else { return nil }
+            var dict: [String: DAPValue] = ["line": .int(line)]
+            if let cond = spec.condition, !cond.isEmpty { dict["condition"] = .string(cond) }
+            if let log = spec.logMessage, !log.isEmpty { dict["logMessage"] = .string(log) }
+            return .object(dict)
+        }
+        let resp = try await transport.sendRequest("setBreakpoints", arguments: [
+            "source": .object([
+                "name": .string((stdPath as NSString).lastPathComponent),
+                "path": .string(stdPath)
+            ]),
+            "breakpoints": .array(dapBPs),
+            "sourceModified": .bool(false)
+        ])
+        guard resp.success else {
+            throw BackendError.commandFailed(command: "setBreakpoints", message: resp.errorMessage)
+        }
+        let raw = resp.body["breakpoints"]?.arrayValue ?? []
+        var out: [Breakpoint] = []
+        for (i, spec) in specs.enumerated() {
+            let entry = i < raw.count ? raw[i] : .null
+            let dapID = entry["id"]?.intValue.map(String.init) ?? "dap-src-\(stdPath.hashValue)-\(i)"
+            let line = entry["line"]?.intValue ?? Int(spec.location.split(separator: ":").last ?? "1") ?? 1
+            let verified = entry["verified"]?.boolValue ?? false
+            let addr = entry["instructionReference"]?.stringValue.flatMap(Address.init(hexString:))
+            out.append(Breakpoint(
+                id: dapID,
+                kind: spec.kind,
+                address: addr,
+                location: SourceLocation(file: stdPath, line: line),
+                originalLocation: spec.location,
+                enabled: spec.isEnabled,
+                condition: spec.condition,
+                logMessage: spec.logMessage,
+                isResolved: verified,
+                isPending: !verified
+            ))
+        }
+        return out
+    }
+
+    public func syncFunctionBreakpoints(specs: [BreakpointSpec]) async throws -> [Breakpoint] {
+        let dapBPs: [DAPValue] = specs.map { spec in
+            var dict: [String: DAPValue] = ["name": .string(spec.location)]
+            if let cond = spec.condition, !cond.isEmpty { dict["condition"] = .string(cond) }
+            return .object(dict)
+        }
+        let resp = try await transport.sendRequest("setFunctionBreakpoints", arguments: [
+            "breakpoints": .array(dapBPs)
+        ])
+        guard resp.success else {
+            throw BackendError.commandFailed(command: "setFunctionBreakpoints", message: resp.errorMessage)
+        }
+        let raw = resp.body["breakpoints"]?.arrayValue ?? []
+        var out: [Breakpoint] = []
+        for (i, spec) in specs.enumerated() {
+            let entry = i < raw.count ? raw[i] : .null
+            let dapID = entry["id"]?.intValue.map(String.init) ?? "dap-fn-\(spec.location)-\(i)"
+            let verified = entry["verified"]?.boolValue ?? false
+            let addr = entry["instructionReference"]?.stringValue.flatMap(Address.init(hexString:))
+            let loc: SourceLocation? = entry["line"]?.intValue.map { line in
+                SourceLocation(file: entry["source"]?["path"]?.stringValue ?? spec.location, line: line)
+            }
+            out.append(Breakpoint(
+                id: dapID,
+                kind: spec.kind,
+                address: addr,
+                location: loc,
+                symbol: spec.location,
+                originalLocation: spec.location,
+                enabled: spec.isEnabled,
+                condition: spec.condition,
+                logMessage: spec.logMessage,
+                isResolved: verified,
+                isPending: !verified
+            ))
+        }
+        return out
+    }
+
+    public func syncInstructionBreakpoints(addresses: [Address]) async throws -> [Breakpoint] {
+        let dapBPs: [DAPValue] = addresses.map { addr in
+            .object(["instructionReference": .string(addr.shortHex)])
+        }
+        let resp = try await transport.sendRequest("setInstructionBreakpoints", arguments: [
+            "breakpoints": .array(dapBPs)
+        ])
+        guard resp.success else {
+            throw BackendError.commandFailed(command: "setInstructionBreakpoints", message: resp.errorMessage)
+        }
+        let raw = resp.body["breakpoints"]?.arrayValue ?? []
+        var out: [Breakpoint] = []
+        for (i, addr) in addresses.enumerated() {
+            let entry = i < raw.count ? raw[i] : .null
+            let dapID = entry["id"]?.intValue.map(String.init) ?? "dap-ins-\(addr.rawValue)"
+            let verified = entry["verified"]?.boolValue ?? false
+            let resolvedAddr = entry["instructionReference"]?.stringValue.flatMap(Address.init(hexString:)) ?? addr
+            out.append(Breakpoint(
+                id: dapID,
+                kind: .software,
+                address: resolvedAddr,
+                originalLocation: "*\(addr.formattedHex())",
+                enabled: true,
+                isResolved: verified,
+                isPending: !verified
+            ))
+        }
+        return out
+    }
+
+    public func listSourceEntries() async throws -> [SourceFileEntry] {
+        guard let resp = try? await transport.sendRequest("loadedSources"), resp.success,
+              let list = resp.body["sources"]?.arrayValue else {
+            return []
+        }
+        var seen = Set<String>()
+        var entries: [SourceFileEntry] = []
+        for s in list {
+            let path = s["path"]?.stringValue ?? s["name"]?.stringValue ?? ""
+            guard !path.isEmpty, seen.insert(path).inserted else { continue }
+            let onDisk = FileManager.default.fileExists(atPath: path)
+            entries.append(SourceFileEntry(
+                id: path,
+                fileName: s["name"]?.stringValue ?? URL(fileURLWithPath: path).lastPathComponent,
+                displayPath: path,
+                fullPath: onDisk ? path : nil,
+                origin: onDisk ? .localFilesystem : .symbolDebugInfo,
+                isResolvedOnDisk: onDisk
+            ))
+        }
+        return entries.sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+    }
+
     // MARK: - Threads, Stack, Registers
 
     public func fetchThreads() async throws -> [ThreadInfo] {
@@ -621,7 +837,11 @@ public actor LLDBBackend: DebuggerBackend {
 
     // MARK: - Disassembly & Source
 
-    public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
+    public func disassembleRaw(
+        range: DisassemblyRange,
+        mode: DisassemblyMode,
+        syntax: DisassemblySyntax
+    ) async throws -> DriverDisassemblyPayload {
         let baseAddr: Address
         let instructionOffset: Int
         let instructionCount: Int
@@ -652,7 +872,7 @@ public actor LLDBBackend: DebuggerBackend {
                let out = try? await executeConsoleCommand("source info -f \"\(basename)\"") {
                 resolvedAddr = Self.extractFirstHexAddress(from: out)
             }
-            guard let found = resolvedAddr else { return [] }
+            guard let found = resolvedAddr else { return .native([]) }
             baseAddr = found
             instructionOffset = 0
             instructionCount = max(32, limit)
@@ -670,13 +890,12 @@ public actor LLDBBackend: DebuggerBackend {
             if !resp.success {
                 throw BackendError.commandFailed(command: "disassemble", message: resp.errorMessage)
             }
-            return []
+            return .native([])
         }
 
-        var items: [DisassemblyItem] = []
+        var instructions: [DisassemblyInstruction] = []
         var activeFile: String? = nil
         var activeLine: Int? = nil
-        var lastEmittedHeader: (String, Int)? = nil
         var lastSymbol: String? = nil
 
         for entry in rawInsns {
@@ -699,26 +918,17 @@ public actor LLDBBackend: DebuggerBackend {
                 activeLine = line
             }
 
-            if mode == .mixedSourceAndAssembly,
-               let file = activeFile, let line = activeLine, line > 0 {
-                if lastEmittedHeader?.0 != file || lastEmittedHeader?.1 != line {
-                    items.append(DisassemblyItem(sourceFile: file, line: line))
-                    lastEmittedHeader = (file, line)
-                }
-            }
-
-            let ins = DisassemblyInstruction(
+            instructions.append(DisassemblyInstruction(
                 address: addr,
                 opcodes: bytes,
                 fullText: text,
                 functionName: lastSymbol,
                 sourceFile: activeFile,
                 sourceLine: activeLine
-            )
-            items.append(DisassemblyItem(instruction: ins))
+            ))
         }
 
-        return items
+        return .native(instructions)
     }
 
     public func fetchVirtualSource(path: String) async -> String? {
@@ -811,8 +1021,8 @@ public actor LLDBBackend: DebuggerBackend {
         return nodes
     }
 
-    public func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
-        let dapFrameID = try? await resolveDAPFrameID(threadID: nil, frameIndex: frameIndex)
+    public func createWatch(expression: String, threadID: String?, frameIndex: Int) async throws -> VariableNode? {
+        let dapFrameID = try? await resolveDAPFrameID(threadID: threadID, frameIndex: frameIndex)
         var args: [String: DAPValue] = [
             "expression": .string(expression),
             "context": .string("watch")
@@ -850,12 +1060,14 @@ public actor LLDBBackend: DebuggerBackend {
         return vars.compactMap(parseDAPVariable)
     }
 
-    public func updateVariables() async throws -> [VariableDelta] {
-        []
+    public func releaseVariableHandles(_ ids: [String]) async {
+        for id in ids {
+            activeWatches.removeValue(forKey: id)
+        }
     }
 
-    public func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
-        let dapFrameID = try? await resolveDAPFrameID(threadID: nil, frameIndex: frameIndex)
+    public func evaluateExpression(_ expr: String, threadID: String?, frameIndex: Int) async throws -> EvalResult {
+        let dapFrameID = try? await resolveDAPFrameID(threadID: threadID, frameIndex: frameIndex)
         var args: [String: DAPValue] = [
             "expression": .string(expr),
             "context": .string("hover")
@@ -874,7 +1086,14 @@ public actor LLDBBackend: DebuggerBackend {
         )
     }
 
-    // MARK: - Console & Monitor
+    public func selectFrame(threadID: String?, frameIndex: Int) async throws {
+        if let tid = threadID, let intTid = Int(tid) {
+            currentThreadID = intTid
+        }
+        _ = try? await resolveDAPFrameID(threadID: threadID, frameIndex: frameIndex)
+    }
+
+    // MARK: - Console
 
     public func executeConsoleCommand(_ command: String) async throws -> String {
         let dapFrameID = frameIDByIndex[0]
@@ -890,10 +1109,6 @@ public actor LLDBBackend: DebuggerBackend {
             throw BackendError.commandFailed(command: command, message: resp.errorMessage)
         }
         return resp.body["result"]?.stringValue ?? ""
-    }
-
-    public func executeMonitorCommand(_ command: String) async throws -> String {
-        throw BackendError.unsupportedCapability("monitor commands")
     }
 
     // MARK: - Private DAP Sync & Helpers
@@ -1063,6 +1278,13 @@ public actor LLDBBackend: DebuggerBackend {
                 await self.handleDAPEvent(event)
             }
         }
+        wirePumpTask?.cancel()
+        wirePumpTask = Task { [weak self] in
+            guard let self else { return }
+            for await trace in self.transport.wireTraces {
+                self.eventContinuation.yield(.wireTrace(trace))
+            }
+        }
     }
 
     private func handleDAPEvent(_ event: DAPEvent) {
@@ -1075,8 +1297,7 @@ public actor LLDBBackend: DebuggerBackend {
             }
 
         case "continued":
-            let tid = event.body["threadId"]?.intValue.map(String.init)
-            eventContinuation.yield(.running(threadID: tid))
+            eventContinuation.yield(.running)
 
         case "stopped":
             frameIDByIndex.removeAll()

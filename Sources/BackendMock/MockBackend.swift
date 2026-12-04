@@ -1,28 +1,99 @@
 import Foundation
 import DebuggerCore
 
-/// Deterministic in-memory DebuggerBackend for instant UI ergonomics iteration and unit tests.
-public actor MockBackend: DebuggerBackend {
+/// Deterministic in-memory DebuggerDriver for instant UI ergonomics iteration and unit tests.
+public actor MockBackend: DebuggerDriver {
     public nonisolated let id: String = "mock"
     public nonisolated let displayName: String = "Mock Kernel Debugger (Built-In)"
-    public nonisolated let capabilities: BackendCapabilities = [
-        .hardwareBreakpoints,
-        .hardwareWatchpoints,
-        .addressBreakpoints,
-        .mixedDisassembly,
-        .registers,
-        .memoryRead,
-        .memoryWrite,
-        .registerWrite,
-        .setNextStatement,
-        .rawConsole,
-        .monitorCommands,
-        .physicalMemoryRead,
-        .dynamicArchSwitch
-    ]
 
-    public nonisolated let events: AsyncStream<DebugEvent>
-    private let eventContinuation: AsyncStream<DebugEvent>.Continuation
+    public nonisolated let profile: AdapterDriverProfile = AdapterDriverProfile(
+        id: "mock",
+        displayName: "Mock Kernel Debugger",
+        subtitle: "Built-in QEMU AArch64 & x86-64 kernel fixtures (instant UI sandbox)",
+        iconSystemName: "cpu",
+        supportsTestConnection: true,
+        defaultTransport: .mockFixture,
+        supportedTransports: [
+            TransportPreset(transport: .mockFixture, label: "Built-In Kernel Fixture")
+        ],
+        fields: [
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.fixtureID,
+                label: "Kernel Fixture",
+                kind: .picker,
+                section: "Simulation Preset",
+                defaultValue: .string("aarch64-kernel-boot"),
+                options: [
+                    ConfigFieldOption(value: "aarch64-kernel-boot", label: "QEMU AArch64 Kernel (MMU Page Table Setup)"),
+                    ConfigFieldOption(value: "x86_64-kernel-paging", label: "QEMU x86-64 Kernel (Page Fault Handler)")
+                ]
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.architecture,
+                label: "Target Architecture",
+                kind: .picker,
+                section: "Simulation Preset",
+                defaultValue: .string(TargetArchitecture.aarch64.rawValue),
+                options: [
+                    ConfigFieldOption(value: TargetArchitecture.aarch64.rawValue, label: TargetArchitecture.aarch64.displayName),
+                    ConfigFieldOption(value: TargetArchitecture.x86_64.rawValue, label: TargetArchitecture.x86_64.displayName)
+                ]
+            )
+        ]
+    )
+
+    public nonisolated let capabilities: DriverCapabilities = DriverCapabilities(
+        supportsStepInstruction: true,
+        supportsReadMemory: true,
+        supportsWriteMemory: true,
+        supportsPhysicalMemory: true,
+        supportsHardwareBreakpoints: true,
+        supportsWatchpoints: true,
+        supportsNativeConditions: false,
+        supportsNativeHitCount: false,
+        supportsDisassembly: true,
+        supportsRegisters: true,
+        supportsReverseExecution: true,
+        supportsLiveEvaluation: true,
+        supportsRuntimeReset: true,
+        supportsDynamicArchitectureSwitch: true,
+        supportsSymbolRelocation: true,
+        supportsSetNextStatement: true,
+        supportsClassPrepareEvents: false,
+        prefersSourceFilesBrowser: false,
+        usesBytecodeAddressing: false,
+        supportsBreakpointLocations: true,
+        breakpointModel: .imperative,
+        defaultDisassemblySyntax: .intel,
+        consolePrompt: "(gdb)",
+        consoleTitle: "Mock Kernel Console",
+        secondaryConsole: SecondaryConsoleSpec(
+            id: "monitor",
+            title: "QEMU Monitor",
+            prompt: "(qemu)",
+            placeholder: "Enter QEMU monitor command…",
+            quickCommands: ["info mem", "info registers", "system_reset"]
+        ),
+        customActions: [
+            CustomActionDescriptor(
+                id: "qemu-info-mem",
+                title: "QEMU Monitor: info mem",
+                subtitle: "Dump live MMU page table mappings",
+                iconSystemName: "memorychip",
+                command: "info mem"
+            ),
+            CustomActionDescriptor(
+                id: "qemu-system-reset",
+                title: "QEMU Monitor: system_reset",
+                subtitle: "Reset QEMU virtual machine",
+                iconSystemName: "arrow.counterclockwise",
+                command: "system_reset"
+            )
+        ]
+    )
+
+    public nonisolated let events: AsyncStream<DriverEvent>
+    private let eventContinuation: AsyncStream<DriverEvent>.Continuation
 
     private var fixture: MockFixture = MockKernelFixtures.aarch64KernelBoot
     private var pcIndex: Int = 4
@@ -34,27 +105,19 @@ public actor MockBackend: DebuggerBackend {
     private var currentThreadID: String = "1"
     private var watches: [VariableNode] = []
 
-    public static var descriptor: BackendDescriptor {
-        BackendDescriptor(
-            id: "mock",
-            displayName: "Mock Kernel Debugger",
-            subtitle: "Built-in QEMU AArch64 & x86-64 kernel fixtures (instant UI sandbox)",
-            iconSystemName: "cpu",
-            connectionForm: .mockFixture,
-            defaultConfig: TargetConnectionConfig(backendID: "mock", transport: .mockFixture, architecture: .aarch64, fixtureID: "aarch64-kernel-boot"),
-            usesNativeBinarySourceRoots: false,
-            capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
-                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement,
-                .rawConsole, .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch
-            ],
-            factory: { MockBackend() }
-        )
+    public static var descriptor: DriverDescriptor {
+        let sample = MockBackend()
+        return DriverDescriptor(
+            profile: sample.profile,
+            capabilities: sample.capabilities
+        ) {
+            MockBackend()
+        }
     }
 
     public init() {
-        var cont: AsyncStream<DebugEvent>.Continuation!
-        self.events = AsyncStream<DebugEvent> { continuation in
+        var cont: AsyncStream<DriverEvent>.Continuation!
+        self.events = AsyncStream<DriverEvent> { continuation in
             cont = continuation
         }
         self.eventContinuation = cont
@@ -101,9 +164,10 @@ public actor MockBackend: DebuggerBackend {
             targetTitle: fixture.title,
             architecture: fixture.architecture,
             initialPC: pc,
-            isRemote: true
+            isRemote: true,
+            consolePrompt: "(gdb)",
+            consoleTitle: "Mock Kernel Console"
         )
-        eventContinuation.yield(.connected(info))
         eventContinuation.yield(.consoleOutput(.debugger, "Connected to \(fixture.title)\n"))
         eventContinuation.yield(.consoleOutput(.debugger, "Symbols loaded from \(fixture.sourcePath) (DWARF v5)\n"))
         emitStop(reason: .breakpointHit, bpID: bp.id)
@@ -116,7 +180,7 @@ public actor MockBackend: DebuggerBackend {
 
     public func loadSymbols(path: String, textOffset: Address?) async throws {
         let name = (path as NSString).lastPathComponent
-        eventContinuation.yield(.symbolsLoaded(SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)))
+        eventContinuation.yield(.modulesChanged([SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)]))
         eventContinuation.yield(.consoleOutput(.debugger, "Loaded symbol table: \(path)\n"))
     }
 
@@ -130,12 +194,16 @@ public actor MockBackend: DebuggerBackend {
     }
 
     public func continueExecution() async throws {
-        eventContinuation.yield(.running(threadID: currentThreadID))
+        eventContinuation.yield(.running)
         try? await Task.sleep(nanoseconds: 60_000_000)
         // Advance until hitting an enabled breakpoint or stepping a few instructions
         for _ in 0..<4 {
             advanceOneInstruction()
             if let hit = breakpoints.first(where: { $0.enabled && $0.address == currentInstruction.address }) {
+                if let idx = breakpoints.firstIndex(where: { $0.id == hit.id }) {
+                    breakpoints[idx].hitCount += 1
+                    eventContinuation.yield(.breakpointUpdated(DriverBreakpointUpdate(id: hit.id, isResolved: true, hitCount: breakpoints[idx].hitCount)))
+                }
                 emitStop(reason: .breakpointHit, bpID: hit.id)
                 return
             }
@@ -215,26 +283,22 @@ public actor MockBackend: DebuggerBackend {
         )
         nextBPID += 1
         breakpoints.append(bp)
-        eventContinuation.yield(.breakpointsChanged(breakpoints))
         return bp
     }
 
     public func removeBreakpoint(id: String) async throws {
         breakpoints.removeAll { $0.id == id }
-        eventContinuation.yield(.breakpointsChanged(breakpoints))
     }
 
     public func setBreakpointEnabled(id: String, enabled: Bool) async throws {
         if let idx = breakpoints.firstIndex(where: { $0.id == id }) {
             breakpoints[idx].enabled = enabled
-            eventContinuation.yield(.breakpointsChanged(breakpoints))
         }
     }
 
     public func setBreakpointCondition(id: String, condition: String?) async throws {
         if let idx = breakpoints.firstIndex(where: { $0.id == id }) {
             breakpoints[idx].condition = condition
-            eventContinuation.yield(.breakpointsChanged(breakpoints))
         }
     }
 
@@ -311,22 +375,12 @@ public actor MockBackend: DebuggerBackend {
         }
     }
 
-    public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
-        if mode == .assemblyOnly {
-            return fixture.instructions.map { DisassemblyItem(instruction: $0) }
-        }
-        let srcLines = fixture.sourceCode.components(separatedBy: .newlines)
-        var items: [DisassemblyItem] = []
-        var lastLine: Int? = nil
-        for ins in fixture.instructions {
-            if let line = ins.sourceLine, line != lastLine {
-                let text = (line > 0 && line <= srcLines.count) ? srcLines[line - 1] : nil
-                items.append(DisassemblyItem(sourceFile: fixture.sourcePath, line: line, text: text))
-                lastLine = line
-            }
-            items.append(DisassemblyItem(instruction: ins))
-        }
-        return items
+    public func disassembleRaw(
+        range: DisassemblyRange,
+        mode: DisassemblyMode,
+        syntax: DisassemblySyntax
+    ) async throws -> DriverDisassemblyPayload {
+        .native(fixture.instructions)
     }
 
     public func fetchVirtualSource(path: String) async -> String? {
@@ -336,8 +390,14 @@ public actor MockBackend: DebuggerBackend {
         return nil
     }
 
-    public func fetchSourceFiles() async throws -> [String] {
-        [fixture.sourcePath]
+    public func listSourceEntries() async throws -> [SourceFileEntry] {
+        [SourceFileEntry(
+            id: fixture.sourcePath,
+            fileName: URL(fileURLWithPath: fixture.sourcePath).lastPathComponent,
+            displayPath: fixture.sourcePath,
+            origin: .driverCache,
+            isResolvedOnDisk: false
+        )]
     }
 
     public func readMemory(address: Address, count: Int, space: MemorySpace) async throws -> MemoryChunk {
@@ -389,8 +449,8 @@ public actor MockBackend: DebuggerBackend {
         }
     }
 
-    public func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
-        let eval = try await evaluateExpression(expression, frameIndex: frameIndex)
+    public func createWatch(expression: String, threadID: String?, frameIndex: Int) async throws -> VariableNode? {
+        let eval = try await evaluateExpression(expression, threadID: threadID, frameIndex: frameIndex)
         let node = VariableNode(id: "watch_\(watches.count + 1)", name: expression, expression: expression, typeName: eval.typeName ?? "uint64_t", value: eval.value)
         watches.append(node)
         return node
@@ -401,11 +461,12 @@ public actor MockBackend: DebuggerBackend {
         return locals.first(where: { $0.id == id })?.children ?? []
     }
 
-    public func updateVariables() async throws -> [VariableDelta] {
-        []
+    public func releaseVariableHandles(_ ids: [String]) async {
+        let idSet = Set(ids)
+        watches.removeAll { idSet.contains($0.id) }
     }
 
-    public func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
+    public func evaluateExpression(_ expr: String, threadID: String?, frameIndex: Int) async throws -> EvalResult {
         let clean = expr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let stripped = clean.hasPrefix("$") ? String(clean.dropFirst()) : clean
         if let reg = registers.first(where: { $0.name.lowercased() == stripped }) {
@@ -424,7 +485,7 @@ public actor MockBackend: DebuggerBackend {
         return out
     }
 
-    public func executeMonitorCommand(_ command: String) async throws -> String {
+    public func executeSecondaryCommand(_ command: String) async throws -> String {
         let lower = command.trimmingCharacters(in: .whitespaces).lowercased()
         let out: String
         if lower.contains("info mem") {

@@ -89,20 +89,21 @@ public struct TargetConnectionConfig: Codable, Sendable, Equatable {
     }
 }
 
-public struct ConnectionTestCheck: Identifiable, Sendable, Equatable {
-    public let id = UUID()
+public struct ConnectionTestCheck: Identifiable, Codable, Sendable, Equatable {
+    public let id: UUID
     public let label: String
     public let passed: Bool
     public let detail: String
 
-    public init(label: String, passed: Bool, detail: String) {
+    public init(id: UUID = UUID(), label: String, passed: Bool, detail: String) {
+        self.id = id
         self.label = label
         self.passed = passed
         self.detail = detail
     }
 }
 
-public struct ConnectionTestResult: Sendable, Equatable {
+public struct ConnectionTestResult: Codable, Sendable, Equatable {
     public let success: Bool
     public let summary: String
     public let checks: [ConnectionTestCheck]
@@ -177,7 +178,7 @@ public enum LLDBPathDetector {
     }
 }
 
-public struct SessionInfo: Sendable, Equatable {
+public struct SessionInfo: Codable, Sendable, Equatable {
     public let backendID: String
     public let targetTitle: String
     public let architecture: TargetArchitecture
@@ -202,29 +203,13 @@ public struct SessionInfo: Sendable, Equatable {
         self.architecture = architecture
         self.initialPC = initialPC
         self.isRemote = isRemote
-        if let consolePrompt {
-            self.consolePrompt = consolePrompt
-        } else if backendID == "lldb-dap" {
-            self.consolePrompt = "(lldb)"
-        } else if backendID == "jdwp" {
-            self.consolePrompt = "(jdwp)"
-        } else {
-            self.consolePrompt = "(gdb)"
-        }
-        if let consoleTitle {
-            self.consoleTitle = consoleTitle
-        } else if backendID == "lldb-dap" {
-            self.consoleTitle = "LLDB Console"
-        } else if backendID == "jdwp" {
-            self.consoleTitle = "JDWP Console"
-        } else {
-            self.consoleTitle = "GDB Console"
-        }
+        self.consolePrompt = consolePrompt ?? "(dbg)"
+        self.consoleTitle = consoleTitle ?? "Debugger Console"
         self.prefersSourceFirst = prefersSourceFirst
     }
 }
 
-public struct SymbolModule: Identifiable, Sendable, Equatable {
+public struct SymbolModule: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let name: String
     public let path: String
@@ -240,7 +225,7 @@ public struct SymbolModule: Identifiable, Sendable, Equatable {
     }
 }
 
-public enum ConsoleStream: String, Sendable {
+public enum ConsoleStream: String, Codable, Sendable {
     case debugger
     case target
     case monitor

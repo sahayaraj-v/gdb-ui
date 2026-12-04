@@ -114,4 +114,37 @@ final class BackendGDBMI3Tests: XCTestCase {
         )
         XCTAssertEqual(simdReg.formattedValue(), "0x00000000000000000000000000000000")
     }
+
+    func testDriverProfileAndTypedWireTraceFormatting() {
+        let profile = GDBMI3Backend.descriptor.profile
+        XCTAssertEqual(profile.id, "gdb-mi3")
+        XCTAssertEqual(profile.defaultTransport, .localProcess)
+        XCTAssertTrue(profile.supportedTransports.contains(where: { $0.transport == .sshRemote }))
+
+        let cfg = profile.buildConnectionConfig(transport: .sshRemote, values: [
+            AdapterDriverProfile.FieldKey.sshTarget: .string("dev@buildbox"),
+            AdapterDriverProfile.FieldKey.host: .string("127.0.0.1"),
+            AdapterDriverProfile.FieldKey.port: .int(2345),
+            AdapterDriverProfile.FieldKey.useExtendedRemote: .bool(true),
+            AdapterDriverProfile.FieldKey.executableArgs: .string("--verbose --count=4"),
+            AdapterDriverProfile.FieldKey.symbolTextOffset: .string("0xffff800000100000"),
+            AdapterDriverProfile.FieldKey.disassemblySyntax: .string(DisassemblySyntax.att.rawValue)
+        ])
+        XCTAssertEqual(cfg.transport, .sshRemote)
+        XCTAssertEqual(cfg.sshTarget, "dev@buildbox")
+        XCTAssertEqual(cfg.port, 2345)
+        XCTAssertTrue(cfg.useExtendedRemote)
+        XCTAssertEqual(cfg.executableArgs, "--verbose --count=4")
+        XCTAssertEqual(cfg.symbolTextOffset, Address(0xffff800000100000))
+        XCTAssertEqual(cfg.disassemblySyntax, .att)
+
+        let trace = WireTraceRecord(
+            wireProtocol: .gdbMI3,
+            direction: .inbound,
+            summary: #"4^done,value="42""#,
+            rawPayload: #"4^done,value="42""#
+        )
+        let spans = LogPrettyFormatter.formatWireTrace(trace, prettyPrint: true)
+        XCTAssertTrue(LogPrettyFormatter.renderPlain(spans).contains("[GDB/MI3]"))
+    }
 }

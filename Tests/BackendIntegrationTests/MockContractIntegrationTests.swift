@@ -62,7 +62,7 @@ final class MockContractIntegrationTests: XCTestCase {
         XCTAssertEqual(regs.first(where: { $0.name == "x1" })?.numericValue, 0x12345678)
 
         // Monitor command + runToAddress
-        let monOut = try await backend.executeMonitorCommand("info mem")
+        let monOut = try await backend.executeSecondaryCommand("info mem")
         XCTAssertTrue(monOut.contains("40100000"))
 
         await collector.clearPendingStops()
@@ -122,11 +122,9 @@ final class MockContractIntegrationTests: XCTestCase {
     @MainActor
     func testDebugStoreSourceFileRefreshStatesAndSearchRoot() async throws {
         let stub = SourceListDelegatingBackend()
-        let registry = BackendRegistry()
-        registry.register(BackendDescriptor(
-            id: "mock-source-stub",
-            displayName: "Mock Source Stub",
-            subtitle: "Test",
+        let registry = DriverRegistry()
+        registry.register(DriverDescriptor(
+            profile: stub.profile,
             capabilities: stub.capabilities,
             factory: { stub }
         ))
@@ -188,15 +186,28 @@ final class MockContractIntegrationTests: XCTestCase {
     }
 }
 
-private actor SourceListDelegatingBackend: DebuggerBackend {
+private actor SourceListDelegatingBackend: DebuggerDriver {
     private let inner = MockBackend()
     private var shouldFail: Bool = true
     private var stubFiles: [String] = []
 
     nonisolated var id: String { "mock-source-stub" }
     nonisolated var displayName: String { inner.displayName }
-    nonisolated var capabilities: BackendCapabilities { inner.capabilities }
-    nonisolated var events: AsyncStream<DebugEvent> { inner.events }
+    nonisolated var profile: AdapterDriverProfile {
+        let base = MockBackend.descriptor.profile
+        return AdapterDriverProfile(
+            id: "mock-source-stub",
+            displayName: base.displayName,
+            subtitle: base.subtitle,
+            iconSystemName: base.iconSystemName,
+            supportsTestConnection: base.supportsTestConnection,
+            defaultTransport: base.defaultTransport,
+            supportedTransports: base.supportedTransports,
+            fields: base.fields
+        )
+    }
+    nonisolated var capabilities: DriverCapabilities { inner.capabilities }
+    nonisolated var events: AsyncStream<DriverEvent> { inner.events }
 
     func setMode(shouldFail: Bool, files: [String]) {
         self.shouldFail = shouldFail
@@ -223,10 +234,6 @@ private actor SourceListDelegatingBackend: DebuggerBackend {
         try await inner.setArchitecture(arch)
     }
 
-    func setDisassemblySyntax(_ syntax: DisassemblySyntax) async throws {
-        try await inner.setDisassemblySyntax(syntax)
-    }
-
     func continueExecution() async throws { try await inner.continueExecution() }
     func interrupt() async throws { try await inner.interrupt() }
     func stepOver(granularity: StepGranularity) async throws { try await inner.stepOver(granularity: granularity) }
@@ -238,10 +245,13 @@ private actor SourceListDelegatingBackend: DebuggerBackend {
     func removeBreakpoint(id: String) async throws { try await inner.removeBreakpoint(id: id) }
     func setBreakpointEnabled(id: String, enabled: Bool) async throws { try await inner.setBreakpointEnabled(id: id, enabled: enabled) }
     func setBreakpointCondition(id: String, condition: String?) async throws { try await inner.setBreakpointCondition(id: id, condition: condition) }
+    func setBreakpointHitCount(id: String, count: Int?) async throws { try await inner.setBreakpointHitCount(id: id, count: count) }
     func listBreakpoints() async throws -> [Breakpoint] { try await inner.listBreakpoints() }
     func fetchThreads() async throws -> [ThreadInfo] { try await inner.fetchThreads() }
     func selectThread(id: String) async throws { try await inner.selectThread(id: id) }
-    func selectFrame(index: Int) async throws { try await inner.selectFrame(index: index) }
+    func selectFrame(threadID: String?, frameIndex: Int) async throws {
+        try await inner.selectFrame(threadID: threadID, frameIndex: frameIndex)
+    }
     func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame] {
         try await inner.fetchStackFrames(threadID: threadID, range: range)
     }
@@ -251,20 +261,29 @@ private actor SourceListDelegatingBackend: DebuggerBackend {
     func writeRegister(name: String, hexValue: String) async throws {
         try await inner.writeRegister(name: name, hexValue: hexValue)
     }
-    func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
-        try await inner.disassemble(range: range, mode: mode)
+    func disassembleRaw(range: DisassemblyRange, mode: DisassemblyMode, syntax: DisassemblySyntax) async throws -> DriverDisassemblyPayload {
+        try await inner.disassembleRaw(range: range, mode: mode, syntax: syntax)
     }
     func fetchVirtualSource(path: String) async -> String? {
         await inner.fetchVirtualSource(path: path)
     }
-    func fetchSourceFiles() async throws -> [String] {
+    func listSourceEntries() async throws -> [SourceFileEntry] {
         if shouldFail {
             throw BackendError.commandFailed(
                 command: "Mock.AllClasses",
                 message: "Simulated source list failure"
             )
         }
-        return stubFiles
+        return stubFiles.map { path in
+            SourceFileEntry(
+                id: path,
+                fileName: (path as NSString).lastPathComponent,
+                displayPath: path,
+                fullPath: nil,
+                origin: .driverCache,
+                isResolvedOnDisk: false
+            )
+        }
     }
     func readMemory(address: Address, count: Int, space: MemorySpace) async throws -> MemoryChunk {
         try await inner.readMemory(address: address, count: count, space: space)
@@ -278,22 +297,22 @@ private actor SourceListDelegatingBackend: DebuggerBackend {
     func fetchLocals(threadID: String?, frameIndex: Int) async throws -> [VariableNode] {
         try await inner.fetchLocals(threadID: threadID, frameIndex: frameIndex)
     }
-    func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
-        try await inner.createWatch(expression: expression, frameIndex: frameIndex)
+    func createWatch(expression: String, threadID: String?, frameIndex: Int) async throws -> VariableNode? {
+        try await inner.createWatch(expression: expression, threadID: threadID, frameIndex: frameIndex)
     }
     func expandVariable(id: String) async throws -> [VariableNode] {
         try await inner.expandVariable(id: id)
     }
-    func updateVariables() async throws -> [VariableDelta] {
-        try await inner.updateVariables()
+    func releaseVariableHandles(_ ids: [String]) async {
+        await inner.releaseVariableHandles(ids)
     }
-    func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
-        try await inner.evaluateExpression(expr, frameIndex: frameIndex)
+    func evaluateExpression(_ expr: String, threadID: String?, frameIndex: Int) async throws -> EvalResult {
+        try await inner.evaluateExpression(expr, threadID: threadID, frameIndex: frameIndex)
     }
     func executeConsoleCommand(_ command: String) async throws -> String {
         try await inner.executeConsoleCommand(command)
     }
-    func executeMonitorCommand(_ command: String) async throws -> String {
-        try await inner.executeMonitorCommand(command)
+    func executeSecondaryCommand(_ command: String) async throws -> String {
+        try await inner.executeSecondaryCommand(command)
     }
 }

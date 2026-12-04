@@ -114,7 +114,7 @@ public struct MainWindowView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if store.capabilities.contains(.dynamicArchSwitch) {
+                if store.capabilities.supportsDynamicArchitectureSwitch {
                     Menu {
                         ForEach([TargetArchitecture.aarch64, .x86_64, .x86_32, .x86_16, .riscv64]) { arch in
                             Button(arch.displayName) { store.setArchitecture(arch) }
@@ -125,7 +125,7 @@ public struct MainWindowView: View {
                     .help("Switch Target Architecture / CPU Mode")
                 }
 
-                if store.capabilities.contains(.symbolRelocation) {
+                if store.capabilities.supportsSymbolRelocation {
                     Button {
                         isSymbolsPopoverPresented.toggle()
                     } label: {
@@ -313,7 +313,7 @@ public struct MainWindowView: View {
                     disassemblyPane
                         .frame(minWidth: 400)
                     VSplitView {
-                        if store.capabilities.contains(.registers) {
+                        if store.capabilities.canReadRegisters {
                             RegistersPanel(store: store)
                             LocalsAndWatchesPanel(store: store)
                         } else {
@@ -332,7 +332,7 @@ public struct MainWindowView: View {
                 HSplitView {
                     disassemblyPane
                         .frame(minWidth: 520)
-                    if store.capabilities.contains(.registers) {
+                    if store.capabilities.canReadRegisters {
                         RegistersPanel(store: store)
                             .frame(minWidth: 320, idealWidth: 380)
                     } else {
@@ -341,7 +341,7 @@ public struct MainWindowView: View {
                     }
                 }
                 HSplitView {
-                    if store.capabilities.contains(.memoryRead) {
+                    if store.capabilities.canReadMemory {
                         hexPane
                             .frame(minWidth: 480)
                         VSplitView {
@@ -690,8 +690,8 @@ public struct MainWindowView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
-            } else if store.architecture == .jvm && store.stackFrames.isEmpty && store.sourceFilesError == nil {
-                Text("No user classes loaded yet (JVM may still be at startup). Continue to a breakpoint or click Add Folder… / Open File…")
+            } else if store.capabilities.prefersSourceFilesBrowser && store.stackFrames.isEmpty && store.sourceFilesError == nil {
+                Text(store.capabilities.emptySourcesHint ?? "No source files loaded yet. Continue to a breakpoint or click Add Folder… / Open File…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
@@ -820,8 +820,8 @@ public struct MainWindowView: View {
                 onHighlightToken: { store.highlightedToken = $0 },
                 onFollowAddress: { store.followInDisassembly($0) },
                 onRunToAddress: { store.runToAddress($0) },
-                onSetProgramCounter: store.capabilities.contains(.setNextStatement) ? { store.setProgramCounter($0) } : nil,
-                onFollowInHex: store.capabilities.contains(.memoryRead) ? { store.followInHex($0) } : nil,
+                onSetProgramCounter: store.capabilities.supportsSetNextStatement ? { store.setProgramCounter($0) } : nil,
+                onFollowInHex: store.capabilities.canReadMemory ? { store.followInHex($0) } : nil,
                 onToggleColumn: { store.toggleDisassemblyColumn($0) },
                 onResetColumns: { store.resetDisassemblyColumns() }
             )
@@ -844,7 +844,7 @@ public struct MainWindowView: View {
                         }
                     }
 
-                if store.capabilities.contains(.physicalMemoryRead) {
+                if store.capabilities.supportsMemorySpaces {
                     Picker("", selection: $store.hexMemorySpace) {
                         ForEach(MemorySpace.allCases) { sp in
                             Text(sp.rawValue).tag(sp)
@@ -857,7 +857,7 @@ public struct MainWindowView: View {
                     }
                 }
 
-                if store.capabilities.contains(.memoryWrite) {
+                if store.capabilities.canWriteMemory {
                     Button {
                         patchAddressInput = store.selectedInspectorLabel.hasPrefix("0x")
                             ? store.selectedInspectorLabel
@@ -925,7 +925,7 @@ public struct MainWindowView: View {
     }
 
     private var visibleBottomTabs: [BottomDrawerTab] {
-        if store.capabilities.contains(.memoryRead) {
+        if store.capabilities.canReadMemory {
             return BottomDrawerTab.allCases
         }
         return [.console, .breakpoints]
@@ -1007,7 +1007,7 @@ public struct CommandPaletteOverlay: View {
     }
 
     private var actions: [PaletteAction] {
-        let insnUnit = (store.architecture == .jvm) ? "bytecode instruction" : "machine instruction"
+        let insnUnit = store.capabilities.usesBytecodeAddressing ? "bytecode instruction" : "machine instruction"
         var list: [PaletteAction] = [
             PaletteAction(title: "Switch to Source Perspective (⌘1)", subtitle: "Calm source-first layout") { store.perspective = .sourceFirst },
             PaletteAction(title: "Switch to Hybrid Perspective (⌘2)", subtitle: "Synced Source + Disassembly + Registers") { store.perspective = .hybrid },
@@ -1030,16 +1030,14 @@ public struct CommandPaletteOverlay: View {
                 store.isConnectionSheetPresented = true
             }
         ]
-        if store.capabilities.contains(.monitorCommands) {
-            list.insert(contentsOf: [
-                PaletteAction(title: "QEMU Monitor: info mem", subtitle: "Dump live MMU page table mappings") {
+        for action in store.capabilities.customActions {
+            list.insert(
+                PaletteAction(title: action.title, subtitle: action.subtitle) {
                     store.activeBottomTab = .console
-                    store.executeMonitor("info mem")
+                    store.triggerCustomAction(id: action.id)
                 },
-                PaletteAction(title: "QEMU Monitor: system_reset", subtitle: "Reset QEMU virtual machine") {
-                    store.executeMonitor("system_reset")
-                }
-            ], at: list.count - 1)
+                at: max(0, list.count - 1)
+            )
         }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)

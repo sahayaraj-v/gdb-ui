@@ -1,8 +1,9 @@
 import Foundation
 
-public struct DisassemblyInstruction: Identifiable, Hashable, Sendable {
+public struct DisassemblyInstruction: Identifiable, Hashable, Codable, Sendable {
     public let id: Address
     public let address: Address
+    public var location: CodeLocation
     public let opcodes: String
     public let mnemonic: String
     public let operands: String
@@ -11,20 +12,26 @@ public struct DisassemblyInstruction: Identifiable, Hashable, Sendable {
     public let functionOffset: Int?
     public let sourceFile: String?
     public let sourceLine: Int?
-    public let comment: String?
+    public var comment: String?
+    public var semanticOperandTokens: [OperandToken]
+
+    public var effectiveLocation: CodeLocation { location }
 
     public init(
         address: Address,
+        location: CodeLocation? = nil,
         opcodes: String,
         fullText: String,
         functionName: String? = nil,
         functionOffset: Int? = nil,
         sourceFile: String? = nil,
         sourceLine: Int? = nil,
-        comment: String? = nil
+        comment: String? = nil,
+        semanticOperandTokens: [OperandToken] = []
     ) {
         self.id = address
         self.address = address
+        self.location = location ?? .virtualAddress(address)
         self.opcodes = opcodes
         self.fullText = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -37,6 +44,7 @@ public struct DisassemblyInstruction: Identifiable, Hashable, Sendable {
         self.sourceFile = sourceFile
         self.sourceLine = sourceLine
         self.comment = comment
+        self.semanticOperandTokens = semanticOperandTokens
     }
 
     /// Splits operands into clickable tokens (registers, hex immediates, symbols).
@@ -60,8 +68,8 @@ public struct DisassemblyInstruction: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct DisassemblyItem: Identifiable, Hashable, Sendable {
-    public enum Kind: Hashable, Sendable {
+public struct DisassemblyItem: Identifiable, Hashable, Codable, Sendable {
+    public enum Kind: Hashable, Codable, Sendable {
         case sourceHeader(file: String, line: Int, text: String?)
         case instruction(DisassemblyInstruction)
     }
@@ -75,25 +83,25 @@ public struct DisassemblyItem: Identifiable, Hashable, Sendable {
     }
 
     public init(instruction: DisassemblyInstruction) {
-        self.id = "ins:\(instruction.address.rawValue)"
+        self.id = instruction.location.instructionItemID
         self.kind = .instruction(instruction)
     }
 }
 
-public enum BranchKind: Sendable, Equatable {
+public enum BranchKind: Codable, Sendable, Equatable {
     case unconditional
     case conditional
     case call
 }
 
-public enum BranchEvaluation: Sendable, Equatable {
+public enum BranchEvaluation: Codable, Sendable, Equatable {
     case taken
     case notTaken
     case unknown
 }
 
 /// Visual gutter jump arrow computed by BranchAnalyzer (OllyDbg/x64dbg style).
-public struct BranchArrow: Identifiable, Hashable, Sendable {
+public struct BranchArrow: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let sourceAddress: Address
     public let targetAddress: Address
@@ -159,7 +167,7 @@ public enum DisassemblyColumn: String, CaseIterable, Codable, Hashable, Identifi
 }
 
 /// Architecture-aware reference documentation for a disassembled machine instruction.
-public struct InstructionDocumentation: Hashable, Sendable {
+public struct InstructionDocumentation: Hashable, Codable, Sendable {
     public let mnemonic: String
     public let syntax: String
     public let summary: String

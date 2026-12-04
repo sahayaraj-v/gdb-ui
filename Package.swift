@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "DebuggerCore", targets: ["DebuggerCore"]),
+        .library(name: "DebuggerAdapter", targets: ["DebuggerAdapter"]),
         .library(name: "BackendMock", targets: ["BackendMock"]),
         .library(name: "BackendGDBMI3", targets: ["BackendGDBMI3"]),
         .library(name: "BackendLLDB", targets: ["BackendLLDB"]),
@@ -22,7 +23,14 @@ let package = Package(
             path: "Sources/DebuggerCore"
         ),
 
-        // Deterministic mock backend with AArch64 & x86_64 kernel fixtures for UI development
+        // Stateful session coordinator, caching, enrichment, capability normalization, and UI contract engine
+        .target(
+            name: "DebuggerAdapter",
+            dependencies: ["DebuggerCore"],
+            path: "Sources/DebuggerAdapter"
+        ),
+
+        // Deterministic mock driver with AArch64 & x86_64 kernel fixtures for UI development
         .target(
             name: "BackendMock",
             dependencies: ["DebuggerCore"],
@@ -53,15 +61,16 @@ let package = Package(
         // Native macOS SwiftUI shell + AppKit (NSView/CoreText/CoreGraphics) high-density canvases
         .target(
             name: "DebuggerUI",
-            dependencies: ["DebuggerCore"],
+            dependencies: ["DebuggerCore", "DebuggerAdapter"],
             path: "Sources/DebuggerUI"
         ),
 
-        // Native macOS executable wiring DebuggerUI with pluggable backends
+        // Native macOS executable wiring DebuggerUI + DebuggerAdapter with pluggable drivers
         .executableTarget(
             name: "GDBUI",
             dependencies: [
                 "DebuggerCore",
+                "DebuggerAdapter",
                 "DebuggerUI",
                 "BackendMock",
                 "BackendGDBMI3",
@@ -79,6 +88,11 @@ let package = Package(
             name: "DebuggerCoreTests",
             dependencies: ["DebuggerCore"],
             path: "Tests/DebuggerCoreTests"
+        ),
+        .testTarget(
+            name: "DebuggerAdapterTests",
+            dependencies: ["DebuggerAdapter", "DebuggerCore", "BackendMock"],
+            path: "Tests/DebuggerAdapterTests"
         ),
         .testTarget(
             name: "BackendGDBMI3Tests",
@@ -99,6 +113,7 @@ let package = Package(
             name: "BackendIntegrationTests",
             dependencies: [
                 "DebuggerCore",
+                "DebuggerAdapter",
                 "DebuggerUI",
                 "BackendMock",
                 "BackendGDBMI3",

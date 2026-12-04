@@ -120,7 +120,7 @@ public enum MemorySpace: String, CaseIterable, Codable, Sendable, Identifiable {
     public var id: String { rawValue }
 }
 
-public enum StepGranularity: String, Sendable {
+public enum StepGranularity: String, Codable, Hashable, Sendable {
     case sourceLine
     case instruction
 }
@@ -146,7 +146,7 @@ public enum DisassemblySyntax: String, CaseIterable, Codable, Sendable, Identifi
     }
 }
 
-public enum DisassemblyRange: Sendable {
+public enum DisassemblyRange: Codable, Equatable, Sendable {
     case aroundAddress(Address, bytesBefore: UInt64, bytesAfter: UInt64)
     case addressRange(start: Address, end: Address)
     case sourceFile(path: String, line: Int, instructionLimit: Int)

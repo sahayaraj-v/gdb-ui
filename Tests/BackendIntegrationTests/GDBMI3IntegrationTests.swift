@@ -251,18 +251,17 @@ final class GDBMI3IntegrationTests: XCTestCase {
                 try await backend.removeBreakpoint(id: innerBP.id)
                 let watchBP = try await backend.addBreakpoint(BreakpointSpec(kind: .watchWrite, location: "g_watched_counter"))
                 let outerPC = try XCTUnwrap(outerFrames.first?.address)
-                let disasm = try await backend.disassemble(
+                let payload = try await backend.disassembleRaw(
                     range: .aroundAddress(outerPC, bytesBefore: 0, bytesAfter: 128),
-                    mode: .assemblyOnly
+                    mode: .assemblyOnly,
+                    syntax: .intel
                 )
-                if let mutateIns = disasm.compactMap({ item -> Address? in
-                    if case .instruction(let ins) = item.kind,
-                       ins.sourceLine == mutateLine,
-                       ins.address.rawValue > outerPC.rawValue {
-                        return ins.address
-                    }
-                    return nil
-                }).first {
+                guard case .native(let disasm) = payload else {
+                    return XCTFail("Expected native disassembly payload")
+                }
+                if let mutateIns = disasm.first(where: {
+                    $0.sourceLine == mutateLine && $0.address.rawValue > outerPC.rawValue
+                })?.address {
                     await collector.clearPendingStops()
                     try await backend.runToAddress(mutateIns)
                     _ = try await collector.awaitStopped(timeoutSeconds: 12.0)

@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import XCTest
 import DebuggerCore
+import DebuggerAdapter
 
 struct ContractExpectation {
     let config: TargetConnectionConfig
@@ -81,7 +82,7 @@ enum BackendContractSuite {
 
     @discardableResult
     static func verifyFullLifecycle(
-        backend: any DebuggerBackend,
+        backend: any DebuggerDriver,
         expectation: ContractExpectation,
         timeoutSeconds: Double = 15.0,
         file: StaticString = #filePath,
@@ -155,8 +156,8 @@ enum BackendContractSuite {
                         line: line
                     )
                     if frames.count > 1 {
-                        try await backend.selectFrame(index: 1)
-                        try await backend.selectFrame(index: 0)
+                        try await backend.selectFrame(threadID: activeThreadID, frameIndex: 1)
+                        try await backend.selectFrame(threadID: activeThreadID, frameIndex: 0)
                     }
                 }
 
@@ -192,7 +193,12 @@ enum BackendContractSuite {
                 }
 
                 if let watchExpr = expectation.watchExpression {
-                    let watchNode = try await backend.createWatch(expression: watchExpr, frameIndex: 0)
+                    let watchNode = try await XCTUnwrap(
+                        try await backend.createWatch(expression: watchExpr, threadID: activeThreadID, frameIndex: 0),
+                        "[\(backend.id)] Expected non-nil watch node for '\(watchExpr)'",
+                        file: file,
+                        line: line
+                    )
                     XCTAssertFalse(watchNode.value.isEmpty, "[\(backend.id)] Watch '\(watchExpr)' returned empty value", file: file, line: line)
                 }
 
@@ -211,21 +217,31 @@ enum BackendContractSuite {
 
                 // Capability-gated registers, memory, disassembly & branch analyzer
                 var registers: [RegisterValue] = []
-                if backend.capabilities.contains(.registers) {
+                if backend.capabilities.supportsRegisters {
                     registers = try await backend.fetchRegisters(threadID: activeThreadID, frameIndex: 0)
-                    XCTAssertFalse(registers.isEmpty, "[\(backend.id)] Expected registers when .registers capability is set", file: file, line: line)
+                    XCTAssertFalse(registers.isEmpty, "[\(backend.id)] Expected registers when supportsRegisters capability is set", file: file, line: line)
                 }
 
-                if backend.capabilities.contains(.memoryRead), frames[0].address.rawValue != 0 {
+                if backend.capabilities.supportsReadMemory, frames[0].address.rawValue != 0 {
                     let chunk = try await backend.readMemory(address: frames[0].address, count: 32, space: .virtual)
                     XCTAssertEqual(chunk.bytes.count, 32, file: file, line: line)
                     _ = try await backend.fetchMemoryRegions()
                 }
 
-                if frames[0].address.rawValue != 0 || backend.capabilities.contains(.mixedDisassembly) {
-                    let items = try await backend.disassemble(
+                if frames[0].address.rawValue != 0 || backend.capabilities.supportsDisassembly {
+                    let payload = try await backend.disassembleRaw(
                         range: .aroundAddress(frames[0].address, bytesBefore: 16, bytesAfter: 64),
-                        mode: .mixedSourceAndAssembly
+                        mode: .mixedSourceAndAssembly,
+                        syntax: .intel
+                    )
+                    let items = await DisassemblyEnricher().buildItems(
+                        from: payload,
+                        mode: .mixedSourceAndAssembly,
+                        syntax: .intel,
+                        architecture: expectation.architecture,
+                        searchRoots: [],
+                        sourceCache: SourceFileCache(),
+                        driver: backend
                     )
                     XCTAssertFalse(items.isEmpty, "[\(backend.id)] Expected disassembly items", file: file, line: line)
                     _ = BranchAnalyzer.analyze(

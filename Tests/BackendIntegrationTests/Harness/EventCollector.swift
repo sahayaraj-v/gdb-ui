@@ -1,7 +1,7 @@
 import Foundation
 import DebuggerCore
 
-/// Async collector over `DebuggerBackend.events` for deterministic awaiting of stops, exits, and wire logs.
+/// Async collector over `DebuggerDriver.events` for deterministic awaiting of stops, exits, and wire logs.
 actor EventCollector {
     private var stopQueue: [StopInfo] = []
     private var stopWaiters: [(id: UUID, reason: StopReason?, cont: CheckedContinuation<StopInfo, Error>)] = []
@@ -11,7 +11,7 @@ actor EventCollector {
     private var pumpTask: Task<Void, Never>?
     private var isStopped: Bool = false
 
-    init(backend: any DebuggerBackend) {
+    init(backend: any DebuggerDriver) {
         let stream = backend.events
         let task = Task { [weak self] in
             for await event in stream {
@@ -115,7 +115,7 @@ actor EventCollector {
         return String(consoleBuffer.suffix(maxChars))
     }
 
-    private func ingest(_ event: DebugEvent) {
+    private func ingest(_ event: DriverEvent) {
         switch event {
         case .stopped(let info):
             if let waiterIdx = stopWaiters.firstIndex(where: { $0.reason == nil || $0.reason == info.reason }) {
@@ -131,8 +131,8 @@ actor EventCollector {
             if consoleBuffer.count > 64_000 {
                 consoleBuffer.removeFirst(consoleBuffer.count - 48_000)
             }
-        case .error(let msg):
-            consoleBuffer.append("[EVENT ERROR] \(msg)\n")
+        case .error(let notice):
+            consoleBuffer.append("[EVENT ERROR] [\(notice.title)] \(notice.message)\n")
         case .disconnected(let reason):
             if let reason {
                 consoleBuffer.append("[DISCONNECTED] \(reason)\n")

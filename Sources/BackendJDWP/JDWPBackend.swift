@@ -1,23 +1,85 @@
 import Foundation
 import DebuggerCore
 
-/// Production Java debugger backend speaking the Java Debug Wire Protocol (JDWP) over TCP.
-public actor JDWPBackend: DebuggerBackend {
+/// Production Java debugger driver speaking the Java Debug Wire Protocol (JDWP) over TCP.
+public actor JDWPBackend: DebuggerDriver {
     public nonisolated let id: String = "jdwp"
     public nonisolated let displayName: String = "Java (JDWP)"
-    public nonisolated let capabilities: BackendCapabilities = [
-        .mixedDisassembly,
-        .rawConsole,
-        .addressBreakpoints
-    ]
 
-    public nonisolated let events: AsyncStream<DebugEvent>
-    private let eventContinuation: AsyncStream<DebugEvent>.Continuation
+    public nonisolated let profile: AdapterDriverProfile = AdapterDriverProfile(
+        id: "jdwp",
+        displayName: "Java (JDWP)",
+        subtitle: "Attach to any JVM via JDWP TCP socket (-agentlib:jdwp, default port 5005)",
+        iconSystemName: "cup.and.saucer",
+        supportsTestConnection: true,
+        defaultTransport: .remoteTCP,
+        supportedTransports: [
+            TransportPreset(
+                transport: .remoteTCP,
+                label: "JDWP Socket Attach",
+                helpText: "Start target JVM with: java -agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=5005 Main"
+            )
+        ],
+        fields: [
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.host,
+                label: "JVM Host",
+                kind: .text,
+                section: "JDWP Socket",
+                placeholder: "127.0.0.1",
+                defaultValue: .string("127.0.0.1")
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.port,
+                label: "JDWP Port",
+                kind: .integer,
+                section: "JDWP Socket",
+                placeholder: "5005",
+                defaultValue: .int(5005)
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.workingDirectory,
+                label: "Java Source Root (Optional)",
+                kind: .directoryPath,
+                section: "Source Lookup",
+                placeholder: "/path/to/src/main/java"
+            )
+        ]
+    )
+
+    public nonisolated let capabilities: DriverCapabilities = DriverCapabilities(
+        supportsStepInstruction: true,
+        supportsReadMemory: false,
+        supportsWriteMemory: false,
+        supportsPhysicalMemory: false,
+        supportsHardwareBreakpoints: false,
+        supportsWatchpoints: false,
+        supportsNativeConditions: false,
+        supportsNativeHitCount: false,
+        supportsDisassembly: true,
+        supportsRegisters: false,
+        supportsReverseExecution: false,
+        supportsLiveEvaluation: true,
+        supportsRuntimeReset: false,
+        supportsClassPrepareEvents: true,
+        prefersSourceFilesBrowser: true,
+        usesBytecodeAddressing: true,
+        supportsBreakpointLocations: true,
+        breakpointModel: .bytecodeLocation,
+        defaultDisassemblySyntax: .intel,
+        consolePrompt: "(jdwp)",
+        consoleTitle: "JDWP Console",
+        emptySourcesHint: "VM suspended before application classes loaded — press Continue or open Sources once classes prepare."
+    )
+
+    public nonisolated let events: AsyncStream<DriverEvent>
+    private let eventContinuation: AsyncStream<DriverEvent>.Continuation
 
     private let transport = JDWPTransport()
     private var idSizes = JDWPIDSizes()
     private var eventPumpTask: Task<Void, Never>?
     private var logPumpTask: Task<Void, Never>?
+    private var wirePumpTask: Task<Void, Never>?
     private var isConnected = false
     private var hasExited = false
 
@@ -70,23 +132,19 @@ public actor JDWPBackend: DebuggerBackend {
         var resolvedAddress: Address?
     }
 
-    public static var descriptor: BackendDescriptor {
-        BackendDescriptor(
-            id: "jdwp",
-            displayName: "Java (JDWP)",
-            subtitle: "Attach to any JVM via JDWP TCP socket (-agentlib:jdwp, default port 5005)",
-            iconSystemName: "cup.and.saucer",
-            connectionForm: .jdwpRemote,
-            defaultConfig: TargetConnectionConfig(backendID: "jdwp", transport: .remoteTCP, port: 5005, architecture: .jvm),
-            usesNativeBinarySourceRoots: false,
-            capabilities: [.mixedDisassembly, .rawConsole, .addressBreakpoints],
-            factory: { JDWPBackend() }
-        )
+    public static var descriptor: DriverDescriptor {
+        let sample = JDWPBackend()
+        return DriverDescriptor(
+            profile: sample.profile,
+            capabilities: sample.capabilities
+        ) {
+            JDWPBackend()
+        }
     }
 
     public init() {
-        var cont: AsyncStream<DebugEvent>.Continuation!
-        self.events = AsyncStream<DebugEvent> { c in cont = c }
+        var cont: AsyncStream<DriverEvent>.Continuation!
+        self.events = AsyncStream<DriverEvent> { c in cont = c }
         self.eventContinuation = cont
     }
 
@@ -204,7 +262,6 @@ public actor JDWPBackend: DebuggerBackend {
             consoleTitle: "JDWP Console",
             prefersSourceFirst: true
         )
-        eventContinuation.yield(.connected(info))
         return info
     }
 
@@ -222,6 +279,8 @@ public actor JDWPBackend: DebuggerBackend {
         eventPumpTask = nil
         logPumpTask?.cancel()
         logPumpTask = nil
+        wirePumpTask?.cancel()
+        wirePumpTask = nil
         await transport.stop()
         isConnected = false
         hasExited = false
@@ -249,7 +308,7 @@ public actor JDWPBackend: DebuggerBackend {
         selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
-            eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
+            eventContinuation.yield(.running)
         }
     }
 
@@ -260,6 +319,7 @@ public actor JDWPBackend: DebuggerBackend {
         eventContinuation.yield(.stopped(StopInfo(
             reason: .paused,
             address: top?.address,
+            codeLocation: top?.codeLocation,
             threadID: currentThreadID > 0 ? String(currentThreadID) : nil,
             location: top?.location,
             functionName: top?.functionName
@@ -302,7 +362,7 @@ public actor JDWPBackend: DebuggerBackend {
         selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
-            eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
+            eventContinuation.yield(.running)
         }
     }
 
@@ -357,7 +417,7 @@ public actor JDWPBackend: DebuggerBackend {
         selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
-            eventContinuation.yield(.running(threadID: String(currentThreadID)))
+            eventContinuation.yield(.running)
         }
     }
 
@@ -672,8 +732,11 @@ public actor JDWPBackend: DebuggerBackend {
         }
     }
 
-    public func selectFrame(index: Int) async throws {
-        selectedFrameIndex = max(0, index)
+    public func selectFrame(threadID: String?, frameIndex: Int) async throws {
+        if let tid = threadID.flatMap(UInt64.init), tid > 0 {
+            currentThreadID = tid
+        }
+        selectedFrameIndex = max(0, frameIndex)
     }
 
     public func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame] {
@@ -756,6 +819,7 @@ public actor JDWPBackend: DebuggerBackend {
             frames.append(StackFrame(
                 level: range.lowerBound + idx,
                 address: Address(codeIndex),
+                codeLocation: .bytecodeOffset(scopeID: methodID, bci: UInt32(clamping: codeIndex), methodName: "\(className).\(methodName)"),
                 functionName: "\(className).\(methodName)",
                 location: sourceLoc,
                 architecture: .jvm
@@ -787,10 +851,13 @@ public actor JDWPBackend: DebuggerBackend {
 
     // MARK: - Disassembly (JVM Bytecode via Method.Bytecodes)
 
-    public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
+    public func disassembleRaw(
+        range: DisassemblyRange,
+        mode: DisassemblyMode,
+        syntax: DisassemblySyntax
+    ) async throws -> DriverDisassemblyPayload {
         switch range {
         case .sourceFile(let path, let line, _):
-            // 1. Prefer an active cached frame whose source matches `path`
             let orderedFrames: [CachedFrame] = {
                 if selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count {
                     return [cachedFrames[selectedFrameIndex]] + cachedFrames.enumerated().compactMap { $0.offset == selectedFrameIndex ? nil : $0.element }
@@ -799,65 +866,62 @@ public actor JDWPBackend: DebuggerBackend {
             }()
             for frame in orderedFrames {
                 if let sf = frame.sourceFile, SourceLocation(file: sf, fullPath: sf, line: frame.line ?? 1).matches(filePath: path) {
-                    let items = try await decodeMethodBytecode(
+                    if let payload = try await fetchRawBytecodePayload(
                         classID: frame.classID,
                         methodID: frame.methodID,
                         functionName: "\(frame.className).\(frame.methodName)",
-                        sourceFile: frame.sourceFile,
-                        mode: mode
-                    )
-                    if !items.isEmpty { return items }
+                        sourceFile: frame.sourceFile
+                    ) {
+                        return payload
+                    }
                 }
             }
-            // 2. Otherwise search loaded classes matching `path` and disassemble the method at `line`
-            if let resolved = try? await resolveClassAndMethod(forSourcePath: path, line: line) {
-                return try await decodeMethodBytecode(
-                    classID: resolved.classID,
-                    methodID: resolved.methodID,
-                    functionName: resolved.functionName,
-                    sourceFile: resolved.sourceFile,
-                    mode: mode
-                )
+            if let resolved = try? await resolveClassAndMethod(forSourcePath: path, line: line),
+               let payload = try await fetchRawBytecodePayload(
+                   classID: resolved.classID,
+                   methodID: resolved.methodID,
+                   functionName: resolved.functionName,
+                   sourceFile: resolved.sourceFile
+               ) {
+                return payload
             }
-            return []
+            return .native([])
 
         case .aroundAddress(let addr, _, _), .addressRange(let addr, _):
-            guard !cachedFrames.isEmpty else { return [] }
+            guard !cachedFrames.isEmpty else { return .native([]) }
             let primaryIdx = (selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count) ? selectedFrameIndex : 0
             let primary = cachedFrames[primaryIdx]
-            let items = try await decodeMethodBytecode(
+            if let payload = try await fetchRawBytecodePayload(
                 classID: primary.classID,
                 methodID: primary.methodID,
                 functionName: "\(primary.className).\(primary.methodName)",
-                sourceFile: primary.sourceFile,
-                mode: mode
-            )
-            if !items.isEmpty { return items }
+                sourceFile: primary.sourceFile
+            ) {
+                return payload
+            }
 
-            // If top/selected frame is native (no bytecodes), try matching address or first Java frame in stack
             for candidate in cachedFrames where candidate.methodID != primary.methodID || candidate.classID != primary.classID {
                 if candidate.codeIndex == addr.rawValue || primaryIdx == 0 {
-                    let fallback = try await decodeMethodBytecode(
+                    if let fallback = try await fetchRawBytecodePayload(
                         classID: candidate.classID,
                         methodID: candidate.methodID,
                         functionName: "\(candidate.className).\(candidate.methodName)",
-                        sourceFile: candidate.sourceFile,
-                        mode: mode
-                    )
-                    if !fallback.isEmpty { return fallback }
+                        sourceFile: candidate.sourceFile
+                    ) {
+                        return fallback
+                    }
                 }
             }
-            return []
+            return .native([])
         }
     }
 
-    private func decodeMethodBytecode(
+    private func fetchRawBytecodePayload(
         classID: UInt64,
         methodID: UInt64,
         functionName: String,
-        sourceFile: String?,
-        mode: DisassemblyMode
-    ) async throws -> [DisassemblyItem] {
+        sourceFile: String?
+    ) async throws -> DriverDisassemblyPayload? {
         var w = JDWPWriter()
         w.writeID(classID, size: idSizes.referenceTypeIDSize)
         w.writeID(methodID, size: idSizes.methodIDSize)
@@ -865,7 +929,7 @@ public actor JDWPBackend: DebuggerBackend {
         let reply = try await transport.sendCommand(set: 6, command: 3, payload: w.data) // Method.Bytecodes
         if reply.errorCode == 511 || reply.errorCode == 101 || reply.errorCode == 99 {
             // NATIVE_METHOD (511), ABSENT_INFORMATION (101), NOT_IMPLEMENTED (99)
-            return []
+            return nil
         }
         guard reply.errorCode == 0 else {
             throw BackendError.commandFailed(
@@ -876,7 +940,7 @@ public actor JDWPBackend: DebuggerBackend {
         var reader = JDWPReader(reply.payload)
         let len = Int(try reader.readInt32())
         let bytes = try reader.readBytes(len)
-        guard !bytes.isEmpty else { return [] }
+        guard !bytes.isEmpty else { return nil }
 
         let lineTable = await fetchLineTable(classID: classID, methodID: methodID) ?? []
         var lineByBCI: [Int: Int] = [:]
@@ -884,27 +948,13 @@ public actor JDWPBackend: DebuggerBackend {
             lineByBCI[Int(entry.codeIndex)] = entry.line
         }
 
-        let insns = JVMBytecodeDecoder.decode(
-            bytes: bytes,
-            functionName: functionName,
+        return .bytecode(
+            scopeID: methodID,
+            methodName: functionName,
             sourceFile: sourceFile,
+            rawBytes: bytes,
             lineByBCI: lineByBCI
         )
-
-        if mode == .assemblyOnly {
-            return insns.map { DisassemblyItem(instruction: $0) }
-        }
-
-        var items: [DisassemblyItem] = []
-        var lastLine: Int? = nil
-        for ins in insns {
-            if let file = ins.sourceFile, let line = ins.sourceLine, line != lastLine {
-                items.append(DisassemblyItem(sourceFile: file, line: line))
-                lastLine = line
-            }
-            items.append(DisassemblyItem(instruction: ins))
-        }
-        return items
     }
 
     private func resolveClassAndMethod(
@@ -1022,7 +1072,7 @@ public actor JDWPBackend: DebuggerBackend {
             || sig.hasPrefix("Ljakarta/")
     }
 
-    public func fetchSourceFiles() async throws -> [String] {
+    public func listSourceEntries() async throws -> [SourceFileEntry] {
         let reply = try await transport.sendCommand(set: 1, command: 3, timeoutSeconds: 20.0) // VirtualMachine.AllClasses
         guard reply.errorCode == 0 else {
             throw BackendError.commandFailed(
@@ -1033,9 +1083,21 @@ public actor JDWPBackend: DebuggerBackend {
         let entries = try Self.parseAllClassesPayload(reply.payload, referenceTypeIDSize: idSizes.referenceTypeIDSize)
 
         var seen = Set<String>()
-        var files: [String] = []
+        var result: [SourceFileEntry] = []
         var appLookupCandidates: [LoadedClassEntry] = []
         var deferredCandidates: [LoadedClassEntry] = []
+
+        func makeEntry(displayPath: String, packagePath: String, origin: SourceOrigin) -> SourceFileEntry {
+            SourceFileEntry(
+                id: displayPath,
+                fileName: URL(fileURLWithPath: displayPath).lastPathComponent,
+                displayPath: displayPath,
+                fullPath: nil,
+                packageName: packagePath.isEmpty ? nil : packagePath.replacingOccurrences(of: "/", with: "."),
+                origin: origin,
+                isResolvedOnDisk: false
+            )
+        }
 
         for entry in entries {
             classSignatureCache[entry.classID] = entry.signature
@@ -1046,7 +1108,7 @@ public actor JDWPBackend: DebuggerBackend {
                 let pkg = Self.packagePath(fromSignature: entry.signature)
                 let rel = pkg.isEmpty ? cachedName : "\(pkg)/\(cachedName)"
                 if seen.insert(rel).inserted {
-                    files.append(rel)
+                    result.append(makeEntry(displayPath: rel, packagePath: pkg, origin: .driverCache))
                 }
                 continue
             }
@@ -1057,24 +1119,19 @@ public actor JDWPBackend: DebuggerBackend {
             }
         }
 
-        // Prioritize non-vendor classes (scanning most recently loaded first) for exact
-        // ReferenceType.SourceFile RPCs, then fall back to signature-derived paths so no
-        // loaded class is ever dropped when AllClasses contains > 400 classes.
-        // Bound both RPC count and total wall time so slow/dropped SourceFile replies
-        // never stall populating the Source Files browser.
         let maxSourceFileRPCs = 30
         let rpcDeadline = Date().addingTimeInterval(1.5)
         var rpcCount = 0
         var rpcTransportFailed = false
         for entry in appLookupCandidates.reversed() {
+            let pkg = Self.packagePath(fromSignature: entry.signature)
             if !rpcTransportFailed && rpcCount < maxSourceFileRPCs && Date() < rpcDeadline && isConnected {
                 rpcCount += 1
                 let lookup = await fetchSourceFileNameChecked(classID: entry.classID, timeoutSeconds: 2.0)
                 if let srcName = lookup.name {
-                    let pkg = Self.packagePath(fromSignature: entry.signature)
                     let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
                     if seen.insert(rel).inserted {
-                        files.append(rel)
+                        result.append(makeEntry(displayPath: rel, packagePath: pkg, origin: .driverCache))
                     }
                     continue
                 }
@@ -1084,18 +1141,19 @@ public actor JDWPBackend: DebuggerBackend {
             }
             if let inferred = Self.inferredSourcePath(fromSignature: entry.signature),
                seen.insert(inferred).inserted {
-                files.append(inferred)
+                result.append(makeEntry(displayPath: inferred, packagePath: pkg, origin: .symbolDebugInfo))
             }
         }
 
         for entry in deferredCandidates {
+            let pkg = Self.packagePath(fromSignature: entry.signature)
             if let inferred = Self.inferredSourcePath(fromSignature: entry.signature),
                seen.insert(inferred).inserted {
-                files.append(inferred)
+                result.append(makeEntry(displayPath: inferred, packagePath: pkg, origin: .symbolDebugInfo))
             }
         }
 
-        return files.sorted()
+        return result.sorted { $0.displayPath.localizedCaseInsensitiveCompare($1.displayPath) == .orderedAscending }
     }
 
     private static func isSystemClassSignature(_ sig: String) -> Bool {
@@ -1219,8 +1277,8 @@ public actor JDWPBackend: DebuggerBackend {
         return nodes
     }
 
-    public func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
-        let eval = try await evaluateExpression(expression, frameIndex: frameIndex)
+    public func createWatch(expression: String, threadID: String?, frameIndex: Int) async throws -> VariableNode? {
+        let eval = try await evaluateExpression(expression, threadID: threadID, frameIndex: frameIndex)
         let node = VariableNode(
             id: "watch_\(watches.count + 1)_\(expression)",
             name: expression,
@@ -1242,21 +1300,23 @@ public actor JDWPBackend: DebuggerBackend {
         return []
     }
 
-    public func updateVariables() async throws -> [VariableDelta] { [] }
+    public func releaseVariableHandles(_ ids: [String]) async {
+        let idSet = Set(ids)
+        watches.removeAll { idSet.contains($0.id) }
+    }
 
-    public func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
+    public func evaluateExpression(_ expr: String, threadID: String?, frameIndex: Int) async throws -> EvalResult {
         let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw BackendError.commandFailed(command: "evaluate", message: "Empty expression")
         }
 
-        // Support dotted / indexed paths like `count`, `this.user.name`, `items[0]`
         let segments = Self.splitExpressionPath(trimmed)
         guard let rootName = segments.first else {
             throw BackendError.commandFailed(command: "evaluate", message: "Invalid expression")
         }
 
-        let locals = try await fetchLocals(threadID: nil, frameIndex: frameIndex)
+        let locals = try await fetchLocals(threadID: threadID, frameIndex: frameIndex)
         guard var current = locals.first(where: { $0.name == rootName }) else {
             throw BackendError.commandFailed(command: "evaluate", message: "No local variable '\(rootName)' in current frame")
         }
@@ -1318,32 +1378,37 @@ public actor JDWPBackend: DebuggerBackend {
             let locs = try await fetchLocals(threadID: nil, frameIndex: selectedFrameIndex)
             return locs.map { "\($0.name): \($0.typeName) = \($0.value)" }.joined(separator: "\n") + "\n"
         case "eval", "p", "print":
-            let res = try await evaluateExpression(arg, frameIndex: selectedFrameIndex)
+            let res = try await evaluateExpression(arg, threadID: nil, frameIndex: selectedFrameIndex)
             return "\(res.expression) = \(res.value) (\(res.typeName ?? ""))\n"
         case "classes":
             let files = try await fetchSourceFiles()
             let filtered = arg.isEmpty ? files : files.filter { $0.localizedCaseInsensitiveContains(arg) }
             return filtered.prefix(50).joined(separator: "\n") + "\n"
         default:
-            if !trimmed.isEmpty, let res = try? await evaluateExpression(trimmed, frameIndex: selectedFrameIndex) {
+            if !trimmed.isEmpty, let res = try? await evaluateExpression(trimmed, threadID: nil, frameIndex: selectedFrameIndex) {
                 return "\(res.expression) = \(res.value)\n"
             }
             return "Unknown JDWP command '\(trimmed)'. Type 'help' for available commands.\n"
         }
     }
 
-    public func executeMonitorCommand(_ command: String) async throws -> String {
-        throw BackendError.unsupportedCapability("QEMU Monitor commands in JDWP")
-    }
-
     // MARK: - Event Pump
 
     private func startLogPump() {
-        guard logPumpTask == nil else { return }
-        logPumpTask = Task { [weak self] in
-            guard let self else { return }
-            for await line in self.transport.logs {
-                self.eventContinuation.yield(.consoleOutput(.log, line))
+        if logPumpTask == nil {
+            logPumpTask = Task { [weak self] in
+                guard let self else { return }
+                for await line in self.transport.logs {
+                    self.eventContinuation.yield(.consoleOutput(.log, line))
+                }
+            }
+        }
+        if wirePumpTask == nil {
+            wirePumpTask = Task { [weak self] in
+                guard let self else { return }
+                for await trace in self.transport.wireTraces {
+                    self.eventContinuation.yield(.wireTrace(trace))
+                }
             }
         }
     }
@@ -1407,10 +1472,16 @@ public actor JDWPBackend: DebuggerBackend {
                     bpID = managedBreakpoints[idx].id
                     matchedCondition = managedBreakpoints[idx].condition
                     matchedLogMessage = managedBreakpoints[idx].logMessage
-                    eventContinuation.yield(.breakpointsChanged(managedBreakpoints.map(toPublicBreakpoint)))
+                    eventContinuation.yield(.breakpointUpdated(DriverBreakpointUpdate(
+                        id: managedBreakpoints[idx].id,
+                        isResolved: true,
+                        isPending: false,
+                        address: managedBreakpoints[idx].resolvedAddress,
+                        resolvedLocation: managedBreakpoints[idx].resolvedLocation,
+                        hitCount: managedBreakpoints[idx].hitCount
+                    )))
                 }
 
-                // Refresh frames for condition/logpoint evaluation if needed
                 if let cond = matchedCondition, !cond.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     _ = try? await fetchStackFrames(threadID: String(tid), range: 0..<8)
                     if !(await evaluateCondition(cond)) {
@@ -1438,12 +1509,13 @@ public actor JDWPBackend: DebuggerBackend {
                 eventContinuation.yield(.stopped(StopInfo(
                     reason: kind == 2 ? .breakpointHit : .endSteppingRange,
                     address: Address(codeIndex),
+                    codeLocation: .bytecodeOffset(scopeID: methodID, bci: UInt32(clamping: codeIndex), methodName: nil),
                     threadID: String(tid),
                     location: loc,
                     breakpointID: bpID
                 )))
 
-            case 8: // CLASS_PREPARE (resolve deferred breakpoints & resume after loop)
+            case 8: // CLASS_PREPARE
                 guard let reqID = try? reader.readInt32(),
                       let _ = try? reader.readID(size: idSizes.objectIDSize), // thread
                       let typeTag = try? reader.readByte(),
@@ -1453,8 +1525,22 @@ public actor JDWPBackend: DebuggerBackend {
                 else { return }
                 classSignatureCache[classID] = sig
 
-                var didBindAny = false
                 let preparedSrcFile = await fetchSourceFileName(classID: classID)
+                if let resolvedDisplay = preparedSrcFile.map({ name -> String in
+                    let pkg = Self.packagePath(fromSignature: sig)
+                    return pkg.isEmpty ? name : "\(pkg)/\(name)"
+                }) ?? Self.inferredSourcePath(fromSignature: sig) {
+                    let pkg = Self.packagePath(fromSignature: sig)
+                    eventContinuation.yield(.classPrepared(SourceFileEntry(
+                        id: resolvedDisplay,
+                        fileName: URL(fileURLWithPath: resolvedDisplay).lastPathComponent,
+                        displayPath: resolvedDisplay,
+                        packageName: pkg.isEmpty ? nil : pkg.replacingOccurrences(of: "/", with: "."),
+                        origin: preparedSrcFile != nil ? .driverCache : .symbolDebugInfo,
+                        isResolvedOnDisk: false
+                    )))
+                }
+
                 var prepIDsToClear = Set<Int32>()
 
                 for idx in managedBreakpoints.indices where managedBreakpoints[idx].jdwpRequestID == nil {
@@ -1483,13 +1569,18 @@ public actor JDWPBackend: DebuggerBackend {
                                 managedBreakpoints[idx].classPrepareRequestID = nil
                                 prepIDsToClear.insert(prepID)
                             }
-                            didBindAny = true
+                            eventContinuation.yield(.breakpointUpdated(DriverBreakpointUpdate(
+                                id: managedBreakpoints[idx].id,
+                                isResolved: true,
+                                isPending: false,
+                                address: managedBreakpoints[idx].resolvedAddress,
+                                resolvedLocation: managedBreakpoints[idx].resolvedLocation
+                            )))
                             break
                         }
                     }
                 }
 
-                // Only clear a CLASS_PREPARE request if no unresolved breakpoints still depend on it
                 for prepID in prepIDsToClear {
                     let stillNeeded = managedBreakpoints.contains { $0.classPrepareRequestID == prepID }
                     if !stillNeeded {
@@ -1500,9 +1591,6 @@ public actor JDWPBackend: DebuggerBackend {
                     }
                 }
 
-                if didBindAny {
-                    eventContinuation.yield(.breakpointsChanged(managedBreakpoints.map(toPublicBreakpoint)))
-                }
                 if suspendPolicy != 0 {
                     shouldResumeAfterComposite = true
                 }

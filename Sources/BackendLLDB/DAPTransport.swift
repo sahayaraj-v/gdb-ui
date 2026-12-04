@@ -129,6 +129,8 @@ public actor DAPTransport {
 
     private let eventContinuation: AsyncStream<DAPEvent>.Continuation
     public nonisolated let events: AsyncStream<DAPEvent>
+    private let wireTraceContinuation: AsyncStream<WireTraceRecord>.Continuation
+    public nonisolated let wireTraces: AsyncStream<WireTraceRecord>
 
     public init(logTraffic: Bool = true) {
         self.logTraffic = logTraffic
@@ -137,6 +139,12 @@ public actor DAPTransport {
             cont = continuation
         }
         self.eventContinuation = cont
+
+        var wireCont: AsyncStream<WireTraceRecord>.Continuation!
+        self.wireTraces = AsyncStream<WireTraceRecord> { continuation in
+            wireCont = continuation
+        }
+        self.wireTraceContinuation = wireCont
     }
 
     public func start(executable: String, arguments: [String] = [], workingDirectory: String? = nil) throws {
@@ -374,10 +382,14 @@ public actor DAPTransport {
         guard logTraffic else { return }
         let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        eventContinuation.yield(DAPEvent(event: "output", body: [
-            "category": .string("wire"),
-            "output": .string("[DAP \(direction)] \(clean)\n")
-        ]))
+        let dir: WireDirection = (direction == ">>>") ? .outbound : ((direction == "<<<") ? .inbound : .error)
+        let summary = clean.count > 120 ? String(clean.prefix(120)) + "…" : clean
+        wireTraceContinuation.yield(WireTraceRecord(
+            wireProtocol: .lldbDAP,
+            direction: dir,
+            summary: summary,
+            rawPayload: clean
+        ))
         let preview = clean.count > 4_000 ? String(clean.prefix(4_000)) + " … [truncated]" : clean
         Task.detached(priority: .utility) {
             let spans = LogPrettyFormatter.formatDAP(direction: direction, payload: preview)

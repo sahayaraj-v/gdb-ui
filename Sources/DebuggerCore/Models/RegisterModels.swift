@@ -10,7 +10,7 @@ public enum RegisterGroup: String, CaseIterable, Codable, Sendable, Identifiable
     public var id: String { rawValue }
 }
 
-public struct FlagBit: Identifiable, Hashable, Sendable {
+public struct FlagBit: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let name: String
     public let bitIndex: Int
@@ -26,7 +26,7 @@ public struct FlagBit: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct RegisterValue: Identifiable, Hashable, Sendable {
+public struct RegisterValue: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let number: Int
     public let name: String

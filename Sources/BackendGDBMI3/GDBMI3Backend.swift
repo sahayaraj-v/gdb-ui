@@ -1,34 +1,195 @@
 import Foundation
 import DebuggerCore
 
-/// Production GDB/MI3 backend tailored for QEMU, OSDev, embedded, and remote/cross GDB targets.
-public actor GDBMI3Backend: DebuggerBackend {
+/// Production GDB/MI3 driver tailored for local programs, gdbserver, QEMU, OSDev, and remote/cross GDB targets.
+public actor GDBMI3Backend: DebuggerDriver {
     public nonisolated let id: String = "gdb-mi3"
-    public nonisolated let displayName: String = "GDB/MI3 (Remote / Cross / QEMU)"
-    public nonisolated let capabilities: BackendCapabilities = [
-        .hardwareBreakpoints,
-        .hardwareWatchpoints,
-        .addressBreakpoints,
-        .mixedDisassembly,
-        .registers,
-        .memoryRead,
-        .memoryWrite,
-        .registerWrite,
-        .setNextStatement,
-        .rawConsole,
-        .monitorCommands,
-        .physicalMemoryRead,
-        .dynamicArchSwitch,
-        .symbolRelocation
-    ]
+    public nonisolated let displayName: String = "GDB/MI3 (Local / Remote / QEMU)"
 
-    public nonisolated let events: AsyncStream<DebugEvent>
-    private let eventContinuation: AsyncStream<DebugEvent>.Continuation
+    public nonisolated let profile: AdapterDriverProfile = AdapterDriverProfile(
+        id: "gdb-mi3",
+        displayName: "GDB/MI3 (Local / Remote / Cross)",
+        subtitle: "Connect to local ELF binaries, gdbserver, QEMU stubs, OpenOCD, or SSH GDB via MI3",
+        iconSystemName: "network",
+        supportsTestConnection: true,
+        defaultTransport: .localProcess,
+        supportedTransports: [
+            TransportPreset(transport: .localProcess, label: "Local Executable"),
+            TransportPreset(transport: .remoteTCP, label: "Remote TCP / gdbserver / QEMU"),
+            TransportPreset(transport: .sshRemote, label: "SSH Remote GDB")
+        ],
+        fields: [
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.gdbBinaryPath,
+                label: "GDB Binary",
+                kind: .executablePath,
+                section: "Debugger Binary",
+                placeholder: GDBPathDetector.defaultPath(),
+                defaultValue: .string(GDBPathDetector.defaultPath()),
+                detectedCandidates: GDBPathDetector.discoverInstalledBinaries()
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.architecture,
+                label: "Target Architecture",
+                kind: .picker,
+                section: "Target",
+                defaultValue: .string(TargetArchitecture.aarch64.rawValue),
+                options: TargetArchitecture.allCases.filter { $0 != .jvm }.map {
+                    ConfigFieldOption(value: $0.rawValue, label: $0.displayName)
+                }
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.executablePath,
+                label: "Executable ELF / Binary",
+                kind: .filePath,
+                section: "Local Program",
+                placeholder: "/path/to/program",
+                visibleWhen: ConfigFieldCondition(transports: [.localProcess])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.executableArgs,
+                label: "Program Arguments",
+                kind: .text,
+                section: "Local Program",
+                placeholder: "arg1 arg2",
+                visibleWhen: ConfigFieldCondition(transports: [.localProcess])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.workingDirectory,
+                label: "Working Directory",
+                kind: .directoryPath,
+                section: "Local Program",
+                placeholder: "/path/to/cwd",
+                visibleWhen: ConfigFieldCondition(transports: [.localProcess, .sshRemote])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.stopOnEntry,
+                label: "Stop on Entry (starti / break main)",
+                kind: .toggle,
+                section: "Local Program",
+                defaultValue: .bool(true),
+                visibleWhen: ConfigFieldCondition(transports: [.localProcess])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.sshTarget,
+                label: "SSH Destination",
+                kind: .text,
+                section: "SSH Remote",
+                placeholder: "user@remote-host",
+                visibleWhen: ConfigFieldCondition(transports: [.sshRemote])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.host,
+                label: "Remote Host",
+                kind: .text,
+                section: "Remote Target",
+                placeholder: "127.0.0.1",
+                defaultValue: .string("127.0.0.1"),
+                visibleWhen: ConfigFieldCondition(transports: [.remoteTCP, .sshRemote])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.port,
+                label: "Remote Port",
+                kind: .integer,
+                section: "Remote Target",
+                placeholder: "1234",
+                defaultValue: .int(1234),
+                visibleWhen: ConfigFieldCondition(transports: [.remoteTCP, .sshRemote])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.useExtendedRemote,
+                label: "Use target extended-remote",
+                kind: .toggle,
+                section: "Remote Target",
+                defaultValue: .bool(false),
+                visibleWhen: ConfigFieldCondition(transports: [.remoteTCP, .sshRemote])
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.symbolFilePath,
+                label: "Symbol File (ELF / DWARF)",
+                kind: .filePath,
+                section: "Symbols & Disassembly",
+                placeholder: "/path/to/kernel.elf"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.symbolTextOffset,
+                label: "Symbol .text Offset (Hex)",
+                kind: .text,
+                section: "Symbols & Disassembly",
+                placeholder: "0x0 (optional)"
+            ),
+            ConfigFieldDescriptor(
+                id: AdapterDriverProfile.FieldKey.disassemblySyntax,
+                label: "x86 Disassembly Syntax",
+                kind: .picker,
+                section: "Symbols & Disassembly",
+                defaultValue: .string(DisassemblySyntax.intel.rawValue),
+                options: DisassemblySyntax.allCases.map {
+                    ConfigFieldOption(value: $0.rawValue, label: $0.displayName)
+                }
+            )
+        ]
+    )
+
+    public nonisolated let capabilities: DriverCapabilities = DriverCapabilities(
+        supportsStepInstruction: true,
+        supportsReadMemory: true,
+        supportsWriteMemory: true,
+        supportsPhysicalMemory: true,
+        supportsHardwareBreakpoints: true,
+        supportsWatchpoints: true,
+        supportsNativeConditions: true,
+        supportsNativeHitCount: true,
+        supportsDisassembly: true,
+        supportsRegisters: true,
+        supportsReverseExecution: false,
+        supportsLiveEvaluation: true,
+        supportsRuntimeReset: true,
+        supportsDynamicArchitectureSwitch: true,
+        supportsSymbolRelocation: true,
+        supportsSetNextStatement: true,
+        supportsClassPrepareEvents: false,
+        prefersSourceFilesBrowser: false,
+        usesBytecodeAddressing: false,
+        supportsBreakpointLocations: true,
+        breakpointModel: .imperative,
+        defaultDisassemblySyntax: .intel,
+        consolePrompt: "(gdb)",
+        consoleTitle: "GDB Console",
+        secondaryConsole: SecondaryConsoleSpec(
+            id: "monitor",
+            title: "Target Monitor",
+            prompt: "(monitor)",
+            placeholder: "Enter target monitor command (e.g. info mem)…",
+            quickCommands: ["info mem", "info registers", "system_reset"]
+        ),
+        customActions: [
+            CustomActionDescriptor(
+                id: "gdb-monitor-info-mem",
+                title: "Target Monitor: info mem",
+                subtitle: "Query QEMU/stub MMU page table mappings",
+                iconSystemName: "memorychip",
+                command: "info mem"
+            ),
+            CustomActionDescriptor(
+                id: "gdb-monitor-system-reset",
+                title: "Target Monitor: system_reset",
+                subtitle: "Reset QEMU / remote stub machine",
+                iconSystemName: "arrow.counterclockwise",
+                command: "system_reset"
+            )
+        ]
+    )
+
+    public nonisolated let events: AsyncStream<DriverEvent>
+    private let eventContinuation: AsyncStream<DriverEvent>.Continuation
 
     private let transport = MI3Transport()
     private var readerTask: Task<Void, Never>?
+    private var wirePumpTask: Task<Void, Never>?
     private var registerNames: [String] = []
     private var currentArch: TargetArchitecture = .aarch64
+    private var currentSyntax: DisassemblySyntax = .intel
     private var activeWatches: [String: String] = [:] // handle -> expression
     private var isConnected = false
     private var isConnecting = false
@@ -36,27 +197,19 @@ public actor GDBMI3Backend: DebuggerBackend {
     private var hasStartedLocalProcess = false
     private var hasExited = false
 
-    public static var descriptor: BackendDescriptor {
-        BackendDescriptor(
-            id: "gdb-mi3",
-            displayName: "GDB/MI3 (Remote / Cross / QEMU)",
-            subtitle: "Connect to QEMU stubs, gdbserver, OpenOCD, or SSH GDB via MI3",
-            iconSystemName: "network",
-            connectionForm: .gdbRemote,
-            defaultConfig: TargetConnectionConfig(backendID: "gdb-mi3", transport: .remoteTCP, port: 1234, architecture: .aarch64),
-            usesNativeBinarySourceRoots: true,
-            capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
-                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement,
-                .rawConsole, .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch, .symbolRelocation
-            ],
-            factory: { GDBMI3Backend() }
-        )
+    public static var descriptor: DriverDescriptor {
+        let sample = GDBMI3Backend()
+        return DriverDescriptor(
+            profile: sample.profile,
+            capabilities: sample.capabilities
+        ) {
+            GDBMI3Backend()
+        }
     }
 
     public init() {
-        var cont: AsyncStream<DebugEvent>.Continuation!
-        self.events = AsyncStream<DebugEvent> { continuation in
+        var cont: AsyncStream<DriverEvent>.Continuation!
+        self.events = AsyncStream<DriverEvent> { continuation in
             cont = continuation
         }
         self.eventContinuation = cont
@@ -270,14 +423,18 @@ public actor GDBMI3Backend: DebuggerBackend {
             targetTitle: title,
             architecture: currentArch,
             initialPC: initialPC,
-            isRemote: config.transport != .localProcess
+            isRemote: config.transport != .localProcess,
+            consolePrompt: "(gdb)",
+            consoleTitle: "GDB Console"
         )
-        eventContinuation.yield(.connected(info))
         return info
     }
 
     public func disconnect(killTarget: Bool) async throws {
         if isConnected && !hasExited {
+            if !activeWatches.isEmpty {
+                await releaseVariableHandles(Array(activeWatches.keys))
+            }
             if killTarget {
                 _ = try? await runMI("-interpreter-exec console \"kill\"", timeoutSeconds: 1.5)
             } else if isRemoteSession {
@@ -291,6 +448,8 @@ public actor GDBMI3Backend: DebuggerBackend {
         }
         readerTask?.cancel()
         readerTask = nil
+        wirePumpTask?.cancel()
+        wirePumpTask = nil
         await transport.stop()
         isConnected = false
         isRemoteSession = false
@@ -309,7 +468,7 @@ public actor GDBMI3Backend: DebuggerBackend {
             _ = try await runMI("-file-exec-and-symbols \"\(escaped)\"")
         }
         let name = (path as NSString).lastPathComponent
-        eventContinuation.yield(.symbolsLoaded(SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)))
+        eventContinuation.yield(.modulesChanged([SymbolModule(name: name, path: path, baseAddress: textOffset, hasDebugSymbols: true)]))
     }
 
     public func setArchitecture(_ arch: TargetArchitecture) async throws {
@@ -530,9 +689,17 @@ public actor GDBMI3Backend: DebuggerBackend {
 
     // MARK: - Disassembly
 
-    public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
-        // Always query mode 5 first so instructions retain sourceLine metadata for Source<->Disasm sync,
-        // and fall back cleanly to mode 2 (pure asm + opcodes) if no DWARF info or unmapped prefix exists.
+    public func disassembleRaw(
+        range: DisassemblyRange,
+        mode: DisassemblyMode,
+        syntax: DisassemblySyntax
+    ) async throws -> DriverDisassemblyPayload {
+        if (currentArch == .x86_64 || currentArch == .x86_32 || currentArch == .x86_16), syntax != currentSyntax {
+            _ = try? await runMI("-gdb-set disassembly-flavor \(syntax.rawValue)")
+            currentSyntax = syntax
+        }
+
+        let items: [DisassemblyItem]
         switch range {
         case .aroundAddress(let addr, let before, let after):
             let isFixedWidth = (currentArch == .aarch64 || currentArch == .arm32 || currentArch == .riscv64)
@@ -542,40 +709,47 @@ public actor GDBMI3Backend: DebuggerBackend {
                 : addr
             let end = Address(addr.rawValue &+ after)
 
-            if let items = try? await queryDisassembly(start: start, end: end, mode: mode, miMode: 5), !items.isEmpty {
-                return items
+            if let res = try? await queryDisassembly(start: start, end: end, mode: mode, miMode: 5), !res.isEmpty {
+                items = res
+            } else if start != addr,
+                      let res = try? await queryDisassembly(start: addr, end: end, mode: mode, miMode: 5), !res.isEmpty {
+                items = res
+            } else if let res = try? await queryDisassembly(start: addr, end: end, mode: mode, miMode: 2), !res.isEmpty {
+                items = res
+            } else {
+                items = try await queryDisassembly(start: addr, end: Address(addr.rawValue &+ 64), mode: mode, miMode: 2)
             }
-            if start != addr,
-               let items = try? await queryDisassembly(start: addr, end: end, mode: mode, miMode: 5), !items.isEmpty {
-                return items
-            }
-            if let items = try? await queryDisassembly(start: addr, end: end, mode: mode, miMode: 2), !items.isEmpty {
-                return items
-            }
-            return try await queryDisassembly(start: addr, end: Address(addr.rawValue &+ 64), mode: mode, miMode: 2)
 
         case .addressRange(let start, let end):
-            if let items = try? await queryDisassembly(start: start, end: end, mode: mode, miMode: 5), !items.isEmpty {
-                return items
+            if let res = try? await queryDisassembly(start: start, end: end, mode: mode, miMode: 5), !res.isEmpty {
+                items = res
+            } else {
+                items = try await queryDisassembly(start: start, end: end, mode: mode, miMode: 2)
             }
-            return try await queryDisassembly(start: start, end: end, mode: mode, miMode: 2)
 
         case .sourceFile(let path, let line, let limit):
             let candidates = [path, (path as NSString).lastPathComponent].filter { !$0.isEmpty }
             var tried = Set<String>()
+            var resolved: [DisassemblyItem] = []
             for candidate in candidates where tried.insert(candidate).inserted {
                 let escaped = escapeMI(candidate)
                 if let resp = try? await runMI("-data-disassemble -f \"\(escaped)\" -l \(max(1, line)) -n \(limit) -- 5") {
-                    let items = parseDisassemblyResponse(resp, mode: mode)
-                    if !items.isEmpty { return items }
+                    let parsed = parseDisassemblyResponse(resp, mode: mode)
+                    if !parsed.isEmpty { resolved = parsed; break }
                 }
                 if let resp = try? await runMI("-data-disassemble -f \"\(escaped)\" -l \(max(1, line)) -n \(limit) -- 2") {
-                    let items = parseDisassemblyResponse(resp, mode: mode)
-                    if !items.isEmpty { return items }
+                    let parsed = parseDisassemblyResponse(resp, mode: mode)
+                    if !parsed.isEmpty { resolved = parsed; break }
                 }
             }
-            return []
+            items = resolved
         }
+
+        let insns: [DisassemblyInstruction] = items.compactMap { item in
+            if case .instruction(let ins) = item.kind { return ins }
+            return nil
+        }
+        return .native(insns)
     }
 
     private func queryDisassembly(
@@ -641,7 +815,7 @@ public actor GDBMI3Backend: DebuggerBackend {
             return MemoryChunk(address: address, space: .virtual, bytes: bytes)
 
         case .physical:
-            let raw = try await executeMonitorCommand("xp/\(count)xb \(address.shortHex)")
+            let raw = try await executeSecondaryCommand("xp/\(count)xb \(address.shortHex)")
             let parsed = parseQEMUPhysicalDump(raw, expectedCount: count)
             return MemoryChunk(address: address, space: .physical, bytes: parsed)
         }
@@ -661,7 +835,7 @@ public actor GDBMI3Backend: DebuggerBackend {
         }
 
         // 2. QEMU MMU page tables (bare-metal / OSDev kernels)
-        if let qemuMem = try? await executeMonitorCommand("info mem") {
+        if let qemuMem = try? await executeSecondaryCommand("info mem") {
             regions.append(contentsOf: Self.parseQEMUInfoMem(qemuMem))
         }
 
@@ -695,7 +869,13 @@ public actor GDBMI3Backend: DebuggerBackend {
         }
     }
 
-    public func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
+    public func createWatch(expression: String, threadID: String?, frameIndex: Int) async throws -> VariableNode? {
+        if let tid = threadID, !tid.isEmpty {
+            _ = try? await runMI("-thread-select \(tid)")
+        }
+        if frameIndex > 0 {
+            _ = try? await runMI("-stack-select-frame \(frameIndex)")
+        }
         let escaped = escapeMI(expression)
         let resp = try await runMI("-var-create - * \"\(escaped)\"")
         let handle = resp.results["name"]?.stringValue ?? "var_\(UUID().uuidString.prefix(6))"
@@ -710,8 +890,8 @@ public actor GDBMI3Backend: DebuggerBackend {
         let varHandle: String
         if id.hasPrefix("local:") {
             let expr = id.split(separator: ":", maxSplits: 2).last.map(String.init) ?? id
-            let created = try await createWatch(expression: expr, frameIndex: 0)
-            varHandle = created.id
+            let created = try await createWatch(expression: expr, threadID: nil, frameIndex: 0)
+            varHandle = created?.id ?? id
         } else {
             varHandle = id
         }
@@ -728,21 +908,16 @@ public actor GDBMI3Backend: DebuggerBackend {
         }
     }
 
-    public func updateVariables() async throws -> [VariableDelta] {
-        let resp = try await runMI("-var-update --all-values *")
-        guard let changelist = resp.results["changelist"]?.listValue else { return [] }
-        return changelist.compactMap { entry -> VariableDelta? in
-            guard let t = entry.tupleValue,
-                  let name = t["name"]?.stringValue,
-                  let val = t["value"]?.stringValue
-            else { return nil }
-            return VariableDelta(id: name, newValue: val)
+    public func releaseVariableHandles(_ ids: [String]) async {
+        for handle in ids where !handle.hasPrefix("local:") {
+            _ = try? await runMI("-var-delete \"\(escapeMI(handle))\"", timeoutSeconds: 2.0)
+            activeWatches.removeValue(forKey: handle)
         }
     }
 
-    public func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
+    public func evaluateExpression(_ expr: String, threadID: String?, frameIndex: Int) async throws -> EvalResult {
         let escaped = escapeMI(expr)
-        let scope = try await buildThreadFrameOptions(threadID: nil, frameIndex: frameIndex)
+        let scope = try await buildThreadFrameOptions(threadID: threadID, frameIndex: frameIndex)
         let resp = try await runMI("-data-evaluate-expression \(scope)\"\(escaped)\"")
         let val = resp.results["value"]?.stringValue ?? ""
         return EvalResult(expression: expr, value: val)
@@ -760,7 +935,14 @@ public actor GDBMI3Backend: DebuggerBackend {
         return ""
     }
 
-    // MARK: - Console & QEMU Monitor
+    public func selectFrame(threadID: String?, frameIndex: Int) async throws {
+        if let tid = threadID, !tid.isEmpty {
+            _ = try? await runMI("-thread-select \(tid)")
+        }
+        _ = try? await runMI("-stack-select-frame \(frameIndex)")
+    }
+
+    // MARK: - Console & Target Monitor
 
     public func executeConsoleCommand(_ command: String) async throws -> String {
         let escaped = escapeMI(command)
@@ -768,7 +950,7 @@ public actor GDBMI3Backend: DebuggerBackend {
         return resp.capturedConsole
     }
 
-    public func executeMonitorCommand(_ command: String) async throws -> String {
+    public func executeSecondaryCommand(_ command: String) async throws -> String {
         let escaped = escapeMI("monitor \(command)")
         let resp = try await runMI("-interpreter-exec console \"\(escaped)\"", captureConsole: true)
         return resp.capturedConsole
@@ -803,6 +985,13 @@ public actor GDBMI3Backend: DebuggerBackend {
                 await self.handleAsyncRecord(record)
             }
         }
+        wirePumpTask?.cancel()
+        wirePumpTask = Task { [weak self] in
+            guard let self else { return }
+            for await trace in self.transport.wireTraces {
+                self.eventContinuation.yield(.wireTrace(trace))
+            }
+        }
     }
 
     private func handleAsyncRecord(_ record: MI3Record) {
@@ -810,8 +999,7 @@ public actor GDBMI3Backend: DebuggerBackend {
         case .execAsync(_, let asyncClass, let results):
             if asyncClass == "running" {
                 guard !hasExited else { return }
-                let tid = results["thread-id"]?.stringValue
-                eventContinuation.yield(.running(threadID: tid))
+                eventContinuation.yield(.running)
             } else if asyncClass == "stopped" {
                 guard !isConnecting else { return }
                 let stop = parseStopInfo(results)
@@ -1086,18 +1274,28 @@ public actor GDBMI3Backend: DebuggerBackend {
         return regions
     }
 
-    public func fetchSourceFiles() async throws -> [String] {
+    public func listSourceEntries() async throws -> [SourceFileEntry] {
         let resp = try await runMI("-file-list-exec-source-files", timeoutSeconds: 8.0)
         guard let list = resp.results["files"]?.listValue else { return [] }
         var seen = Set<String>()
-        var files: [String] = []
+        var entries: [SourceFileEntry] = []
         for entry in list {
             guard let t = entry.tupleValue else { continue }
-            guard let path = t["fullname"]?.stringValue ?? t["file"]?.stringValue, !path.isEmpty else { continue }
+            let fullname = t["fullname"]?.stringValue
+            let file = t["file"]?.stringValue
+            guard let path = fullname ?? file, !path.isEmpty else { continue }
             if seen.insert(path).inserted {
-                files.append(path)
+                let onDisk = fullname.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                entries.append(SourceFileEntry(
+                    id: path,
+                    fileName: URL(fileURLWithPath: path).lastPathComponent,
+                    displayPath: file ?? path,
+                    fullPath: fullname,
+                    origin: onDisk ? .localFilesystem : .symbolDebugInfo,
+                    isResolvedOnDisk: onDisk
+                ))
             }
         }
-        return files.sorted()
+        return entries.sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
     }
 }

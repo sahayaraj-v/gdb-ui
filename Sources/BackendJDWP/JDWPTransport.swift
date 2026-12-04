@@ -253,6 +253,9 @@ public actor JDWPTransport {
     private let logContinuation: AsyncStream<String>.Continuation
     public nonisolated let logs: AsyncStream<String>
 
+    private let wireTraceContinuation: AsyncStream<WireTraceRecord>.Continuation
+    public nonisolated let wireTraces: AsyncStream<WireTraceRecord>
+
     public init(logTraffic: Bool = true) {
         self.logTraffic = logTraffic
         var cont: AsyncStream<JDWPPacket>.Continuation!
@@ -262,6 +265,10 @@ public actor JDWPTransport {
         var logCont: AsyncStream<String>.Continuation!
         self.logs = AsyncStream<String> { c in logCont = c }
         self.logContinuation = logCont
+
+        var wireCont: AsyncStream<WireTraceRecord>.Continuation!
+        self.wireTraces = AsyncStream<WireTraceRecord> { c in wireCont = c }
+        self.wireTraceContinuation = wireCont
     }
 
     public func connect(host: String, port: Int, timeoutSeconds: Double = 8.0) async throws {
@@ -502,7 +509,14 @@ public actor JDWPTransport {
         guard logTraffic else { return }
         let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        logContinuation.yield("[JDWP \(direction)] \(clean)\n")
+        let dir: WireDirection = (direction == ">>>") ? .outbound : ((direction == "<<<") ? .inbound : .error)
+        let summary = clean.count > 120 ? String(clean.prefix(120)) + "…" : clean
+        wireTraceContinuation.yield(WireTraceRecord(
+            wireProtocol: .jdwp,
+            direction: dir,
+            summary: summary,
+            rawPayload: clean
+        ))
         let preview = clean.count > 4_000 ? String(clean.prefix(4_000)) + " … [truncated]" : clean
         Task.detached(priority: .utility) {
             let spans = LogPrettyFormatter.formatJDWP(direction: direction, payload: preview)

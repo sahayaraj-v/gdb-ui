@@ -52,7 +52,7 @@ struct GDBUI: App {
             NSApplication.shared.applicationIconImage = icon
         }
 
-        let registry = BackendRegistry()
+        let registry = DriverRegistry()
         registry.register(GDBMI3Backend.descriptor)
         registry.register(LLDBBackend.descriptor)
         registry.register(JDWPBackend.descriptor)
