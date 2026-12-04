@@ -62,13 +62,95 @@ public enum InstructionDocumentationProvider {
             return lookupRISCV64(cleaned)
         case .arm32:
             return lookupARM32(cleaned)
+        case .jvm:
+            return lookupJVM(cleaned)
         case .unknown:
             return lookupAArch64(cleaned)
                 ?? lookupX86(cleaned, operands: operands, syntax: syntax)
                 ?? lookupRISCV64(cleaned)
                 ?? lookupARM32(cleaned)
+                ?? lookupJVM(cleaned)
         }
     }
+
+    // MARK: - JVM Bytecode Lookup
+
+    private static func lookupJVM(_ mn: String) -> InstructionDocumentation? {
+        if let entry = jvmTable[mn] {
+            return InstructionDocumentation(
+                mnemonic: mn,
+                syntax: entry.syntax,
+                summary: entry.summary,
+                details: entry.details
+            )
+        }
+        if mn.hasPrefix("iload_") || mn.hasPrefix("lload_") || mn.hasPrefix("fload_") || mn.hasPrefix("dload_") || mn.hasPrefix("aload_") {
+            return InstructionDocumentation(
+                mnemonic: mn,
+                syntax: mn,
+                summary: "Load local variable onto operand stack",
+                details: "Shorthand load for local variable slot \(mn.split(separator: "_").last ?? "")."
+            )
+        }
+        if mn.hasPrefix("istore_") || mn.hasPrefix("lstore_") || mn.hasPrefix("fstore_") || mn.hasPrefix("dstore_") || mn.hasPrefix("astore_") {
+            return InstructionDocumentation(
+                mnemonic: mn,
+                syntax: mn,
+                summary: "Store top of operand stack into local variable",
+                details: "Shorthand store into local variable slot \(mn.split(separator: "_").last ?? "")."
+            )
+        }
+        if mn.hasPrefix("iconst_") || mn.hasPrefix("lconst_") || mn.hasPrefix("fconst_") || mn.hasPrefix("dconst_") {
+            return InstructionDocumentation(
+                mnemonic: mn,
+                syntax: mn,
+                summary: "Push constant onto operand stack",
+                details: "Pushes a small compile-time constant without a constant-pool lookup."
+            )
+        }
+        if mn.hasPrefix("if") {
+            return InstructionDocumentation(
+                mnemonic: mn,
+                syntax: "\(mn) <bci>",
+                summary: "Conditional bytecode branch",
+                details: "Pops value(s) from the operand stack and branches to target bytecode index if condition holds."
+            )
+        }
+        return nil
+    }
+
+    private static let jvmTable: [String: (syntax: String, summary: String, details: String)] = [
+        "nop": ("nop", "No operation", "Does nothing."),
+        "aconst_null": ("aconst_null", "Push null reference", "Pushes a null object reference onto the operand stack."),
+        "bipush": ("bipush <byte>", "Push signed byte as int", "Sign-extends an 8-bit immediate to int and pushes it."),
+        "sipush": ("sipush <short>", "Push signed short as int", "Sign-extends a 16-bit immediate to int and pushes it."),
+        "ldc": ("ldc #<index>", "Push constant from constant pool", "Pushes an int, float, String, or Class constant."),
+        "ldc_w": ("ldc_w #<index>", "Push constant (wide index)", "Pushes a constant from the constant pool using a 16-bit index."),
+        "ldc2_w": ("ldc2_w #<index>", "Push long/double constant", "Pushes a 64-bit long or double constant from the constant pool."),
+        "dup": ("dup", "Duplicate top stack value", "Duplicates the top word on the operand stack."),
+        "pop": ("pop", "Pop top stack value", "Discards the top word on the operand stack."),
+        "iadd": ("iadd", "Add two ints", "Pops two ints, pushes their sum."),
+        "isub": ("isub", "Subtract two ints", "Pops two ints, pushes value1 - value2."),
+        "imul": ("imul", "Multiply two ints", "Pops two ints, pushes their product."),
+        "idiv": ("idiv", "Divide two ints", "Pops two ints, pushes value1 / value2."),
+        "iinc": ("iinc <slot>, <delta>", "Increment local int", "Adds a signed byte constant directly to a local int variable."),
+        "goto": ("goto <bci>", "Unconditional branch", "Jumps to the target bytecode index within the method."),
+        "return": ("return", "Return void from method", "Exits the current void method."),
+        "ireturn": ("ireturn", "Return int from method", "Returns the top int value to the caller."),
+        "lreturn": ("lreturn", "Return long from method", "Returns the top long value to the caller."),
+        "areturn": ("areturn", "Return object reference", "Returns the top object reference to the caller."),
+        "getstatic": ("getstatic #<index>", "Get static field", "Pushes the value of a static class field."),
+        "putstatic": ("putstatic #<index>", "Set static field", "Stores the top stack value into a static class field."),
+        "getfield": ("getfield #<index>", "Get instance field", "Pops objectref and pushes the value of its field."),
+        "putfield": ("putfield #<index>", "Set instance field", "Pops value and objectref, stores value into field."),
+        "invokevirtual": ("invokevirtual #<index>", "Invoke instance method", "Dispatches an instance method based on runtime class."),
+        "invokespecial": ("invokespecial #<index>", "Invoke constructor/private/super", "Directly invokes <init>, private, or superclass method."),
+        "invokestatic": ("invokestatic #<index>", "Invoke static method", "Invokes a class (static) method."),
+        "invokeinterface": ("invokeinterface #<index>", "Invoke interface method", "Dispatches an interface method on the target object."),
+        "invokedynamic": ("invokedynamic #<index>", "Invoke dynamic call site", "Invokes a bootstrap-linked dynamic call site (e.g. lambdas)."),
+        "new": ("new #<index>", "Allocate new object", "Allocates an uninitialized object instance and pushes its reference."),
+        "athrow": ("athrow", "Throw exception", "Throws the Throwable reference at the top of the operand stack.")
+    ]
 
     // MARK: - AArch64 Lookup
 
