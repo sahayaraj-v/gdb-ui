@@ -51,6 +51,7 @@ public actor LLDBBackend: DebuggerBackend {
         var instructionAddress: Address?
         var resolvedAddress: Address?
         var resolvedLocation: SourceLocation?
+        var lldbWatchpointID: String?
         var hitCount: Int = 0
     }
     private var managedBreakpoints: [ManagedBreakpoint] = []
@@ -383,7 +384,12 @@ public actor LLDBBackend: DebuggerBackend {
             case .watchAccess: watchFlag = "-w read_write"
             default: watchFlag = "-w write"
             }
-            _ = try await executeConsoleCommand("watchpoint set expression \(watchFlag) -- \(spec.location)")
+            let output = try await executeConsoleCommand("watchpoint set expression \(watchFlag) -- \(spec.location)")
+            var wpID: String? = nil
+            if let wpRange = output.range(of: #"Watchpoint\s+(\d+)\s*:"#, options: .regularExpression) {
+                let digits = output[wpRange].filter(\.isNumber)
+                if !digits.isEmpty { wpID = String(digits) }
+            }
             let id = "\(nextLocalBPID)"
             nextLocalBPID += 1
             let managed = ManagedBreakpoint(
@@ -392,7 +398,8 @@ public actor LLDBBackend: DebuggerBackend {
                 originalLocation: spec.location,
                 enabled: true,
                 condition: spec.condition,
-                logMessage: spec.logMessage
+                logMessage: spec.logMessage,
+                lldbWatchpointID: wpID
             )
             managedBreakpoints.append(managed)
             return toPublicBreakpoint(managed)
@@ -446,7 +453,8 @@ public actor LLDBBackend: DebuggerBackend {
         } else if removed.instructionAddress != nil {
             try await syncInstructionBreakpoints()
         } else if removed.kind == .watchWrite || removed.kind == .watchRead || removed.kind == .watchAccess {
-            _ = try? await executeConsoleCommand("watchpoint delete \(id)")
+            let targetWPID = removed.lldbWatchpointID ?? id
+            _ = try? await executeConsoleCommand("watchpoint delete \(targetWPID)")
         }
     }
 
@@ -1076,16 +1084,19 @@ public actor LLDBBackend: DebuggerBackend {
                 currentThreadID = tid
             }
             let rawReason = (event.body["reason"]?.stringValue ?? "").lowercased()
+            let rawDesc = (event.body["description"]?.stringValue ?? "").lowercased()
             let reason: StopReason
-            switch rawReason {
-            case _ where rawReason.contains("data breakpoint") || rawReason.contains("watchpoint"):
+            if rawReason.contains("data breakpoint") || rawReason.contains("watchpoint") || rawDesc.contains("watchpoint") {
                 reason = .watchpointTrigger
-            case _ where rawReason.contains("breakpoint"):
+            } else if rawReason.contains("breakpoint") {
                 reason = .breakpointHit
-            case "step": reason = .endSteppingRange
-            case "exception", "signal": reason = .signalReceived
-            case "entry", "pause": reason = .paused
-            default: reason = .paused
+            } else {
+                switch rawReason {
+                case "step": reason = .endSteppingRange
+                case "exception", "signal": reason = .signalReceived
+                case "entry", "pause": reason = .paused
+                default: reason = .paused
+                }
             }
 
             let stop = StopInfo(

@@ -3,9 +3,9 @@
 #include <stdio.h>
 #include <unistd.h>
 
-volatile int32_t g_watched_counter = 10;
-volatile int32_t g_memory_target = 0x11223344;
-volatile int32_t g_keep_spinning = 1;
+volatile int64_t g_watched_counter = 10;
+volatile int64_t g_memory_target = 0x11223344;
+volatile int64_t g_keep_spinning = 1;
 
 typedef struct {
     int worker_id;
