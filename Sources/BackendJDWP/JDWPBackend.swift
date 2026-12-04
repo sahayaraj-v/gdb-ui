@@ -16,6 +16,7 @@ public actor JDWPBackend: DebuggerBackend {
     private let transport = JDWPTransport()
     private var idSizes = JDWPIDSizes()
     private var eventPumpTask: Task<Void, Never>?
+    private var logPumpTask: Task<Void, Never>?
     private var isConnected = false
     private var hasExited = false
 
@@ -87,7 +88,7 @@ public actor JDWPBackend: DebuggerBackend {
 
     public func testConnection(config: TargetConnectionConfig) async -> ConnectionTestResult {
         var checks: [ConnectionTestCheck] = []
-        let probe = JDWPTransport()
+        let probe = JDWPTransport(logTraffic: false)
         defer { Task { await probe.stop() } }
 
         do {
@@ -133,6 +134,7 @@ public actor JDWPBackend: DebuggerBackend {
 
     public func connect(config: TargetConnectionConfig) async throws -> SessionInfo {
         hasExited = false
+        startLogPump()
         try await transport.connect(host: config.host, port: config.port, timeoutSeconds: 8.0)
 
         // 1. Query ID sizes
@@ -948,6 +950,16 @@ public actor JDWPBackend: DebuggerBackend {
 
     // MARK: - Event Pump
 
+    private func startLogPump() {
+        guard logPumpTask == nil else { return }
+        logPumpTask = Task { [weak self] in
+            guard let self else { return }
+            for await line in self.transport.logs {
+                self.eventContinuation.yield(.consoleOutput(.log, line))
+            }
+        }
+    }
+
     private func startEventPump() {
         eventPumpTask?.cancel()
         eventPumpTask = Task { [weak self] in
@@ -1097,7 +1109,12 @@ public actor JDWPBackend: DebuggerBackend {
     private func sendChecked(set: UInt8, command: UInt8, payload: Data = Data()) async throws -> JDWPPacket {
         let reply = try await transport.sendCommand(set: set, command: command, payload: payload)
         guard reply.errorCode == 0 else {
-            throw BackendError.commandFailed(command: "JDWP(\(set),\(command))", message: "JDWP error \(reply.errorCode)")
+            let cmdName = JDWPProtocolDescriber.commandName(set: set, command: command)
+            let errName = JDWPProtocolDescriber.errorName(reply.errorCode)
+            throw BackendError.commandFailed(
+                command: "\(cmdName) (\(set),\(command))",
+                message: "JDWP error \(reply.errorCode) (\(errName))"
+            )
         }
         return reply
     }

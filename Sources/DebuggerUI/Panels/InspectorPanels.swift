@@ -871,7 +871,7 @@ public struct ConsolePanel: View {
 
     private func fontWeight(for kind: LogTokenKind) -> Font.Weight {
         switch kind {
-        case .badgeGDB, .badgeLLDB, .badgeMonitor, .badgeTarget, .badgeSystem,
+        case .badgeGDB, .badgeLLDB, .badgeJDWP, .badgeMonitor, .badgeTarget, .badgeSystem,
              .directionOut, .directionIn, .directionErr, .prompt, .command,
              .statusOK, .statusWarn, .statusError:
             return .semibold
@@ -886,6 +886,7 @@ public struct ConsolePanel: View {
         case .timestamp:    return Color(white: 0.48)
         case .badgeGDB:     return Color(red: 0.35, green: 0.82, blue: 0.96)
         case .badgeLLDB:    return Color(red: 0.92, green: 0.52, blue: 0.88)
+        case .badgeJDWP:    return Color(red: 0.98, green: 0.64, blue: 0.28)
         case .badgeMonitor: return Color(red: 0.72, green: 0.58, blue: 0.98)
         case .badgeTarget:  return Color(red: 0.45, green: 0.86, blue: 0.52)
         case .badgeSystem:  return Color(red: 0.96, green: 0.76, blue: 0.36)

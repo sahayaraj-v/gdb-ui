@@ -7,6 +7,7 @@ public enum LogTokenKind: Hashable, Sendable {
     case timestamp
     case badgeGDB
     case badgeLLDB
+    case badgeJDWP
     case badgeMonitor
     case badgeTarget
     case badgeSystem
@@ -41,9 +42,10 @@ public struct StyledLogSpan: Equatable, Sendable {
 public enum LogBackendSource: String, Sendable {
     case gdb = "GDB/MI3"
     case lldb = "LLDB/DAP"
+    case jdwp = "JDWP"
 }
 
-/// Architecture-independent pretty printer and colorizer for GDB/MI3, LLDB/DAP,
+/// Architecture-independent pretty printer and colorizer for GDB/MI3, LLDB/DAP, JDWP,
 /// stderr, and interactive debugger console logs.
 public enum LogPrettyFormatter {
     private static let timeLock = NSLock()
@@ -156,7 +158,56 @@ public enum LogPrettyFormatter {
         return spans
     }
 
-    /// Formats a backend stderr line (`[GDB stderr]` / `[LLDB stderr]`).
+    /// Pretty-prints a JDWP wire packet message (`>>>`, `<<<`, or `!!!`).
+    public static func formatJDWP(
+        direction: String,
+        payload: String,
+        timestamp: Date? = Date(),
+        prettyPrint: Bool = true
+    ) -> [StyledLogSpan] {
+        let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        var spans: [StyledLogSpan] = []
+
+        if let timestamp {
+            spans.append(StyledLogSpan(formatTimestamp(timestamp) + " ", kind: .timestamp))
+        }
+        spans.append(StyledLogSpan("[JDWP]", kind: .badgeJDWP))
+        spans.append(StyledLogSpan(" ", kind: .plain))
+        spans.append(StyledLogSpan(direction, kind: directionKind(direction)))
+        spans.append(StyledLogSpan(" ", kind: .plain))
+
+        if direction == "!!!" {
+            spans.append(StyledLogSpan(clean, kind: .statusError))
+            return spans
+        }
+
+        if let data = clean.data(using: .utf8),
+           let jsonObj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            if let dict = jsonObj as? [String: Any] {
+                appendJDWPSummaryHeader(dict, into: &spans)
+                if prettyPrint {
+                    spans.append(StyledLogSpan("\n  ", kind: .plain))
+                    appendPrettyJSON(dict, indent: 2, into: &spans)
+                } else {
+                    spans.append(StyledLogSpan("  ", kind: .plain))
+                    appendCompactJSON(dict, into: &spans)
+                }
+            } else {
+                if prettyPrint {
+                    spans.append(StyledLogSpan("\n  ", kind: .plain))
+                    appendPrettyJSON(jsonObj, indent: 2, into: &spans)
+                } else {
+                    appendCompactJSON(jsonObj, into: &spans)
+                }
+            }
+            return spans
+        }
+
+        appendHighlightedInlineText(clean, baseKind: .plain, into: &spans)
+        return spans
+    }
+
+    /// Formats a backend stderr line (`[GDB stderr]` / `[LLDB stderr]` / `[JDWP stderr]`).
     public static func formatStderr(
         source: LogBackendSource,
         text: String,
@@ -167,14 +218,19 @@ public enum LogPrettyFormatter {
         if let timestamp {
             spans.append(StyledLogSpan(formatTimestamp(timestamp) + " ", kind: .timestamp))
         }
-        let label = source == .gdb ? "[GDB stderr]" : "[LLDB stderr]"
+        let label: String
+        switch source {
+        case .gdb:  label = "[GDB stderr]"
+        case .lldb: label = "[LLDB stderr]"
+        case .jdwp: label = "[JDWP stderr]"
+        }
         spans.append(StyledLogSpan(label, kind: .directionErr))
         spans.append(StyledLogSpan(" ", kind: .plain))
         spans.append(StyledLogSpan(clean, kind: .statusError))
         return spans
     }
 
-    /// Formats any in-app console entry (automatically detecting MI3/DAP wire logs,
+    /// Formats any in-app console entry (automatically detecting MI3/DAP/JDWP wire logs,
     /// raw JSON, prompts, addresses, errors, warnings, and key=value pairs).
     public static func formatConsoleEntry(
         stream: ConsoleStream,
@@ -185,7 +241,7 @@ public enum LogPrettyFormatter {
         let trimmed = text.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return [] }
 
-        // Detect tagged MI3 wire records routed into the log stream
+        // Detect tagged MI3/DAP/JDWP wire records routed into the log stream
         for dir in [">>>", "<<<", "!!!"] {
             let miPrefix = "[MI3 \(dir)] "
             if trimmed.hasPrefix(miPrefix) {
@@ -197,6 +253,11 @@ public enum LogPrettyFormatter {
                 let body = String(trimmed.dropFirst(dapPrefix.count))
                 return formatDAP(direction: dir, payload: body, timestamp: timestamp, prettyPrint: prettyPrint)
             }
+            let jdwpPrefix = "[JDWP \(dir)] "
+            if trimmed.hasPrefix(jdwpPrefix) {
+                let body = String(trimmed.dropFirst(jdwpPrefix.count))
+                return formatJDWP(direction: dir, payload: body, timestamp: timestamp, prettyPrint: prettyPrint)
+            }
         }
 
         if trimmed.hasPrefix("[MI3 stderr] ") {
@@ -204,6 +265,9 @@ public enum LogPrettyFormatter {
         }
         if trimmed.hasPrefix("[DAP stderr] ") {
             return formatStderr(source: .lldb, text: String(trimmed.dropFirst(13)), timestamp: timestamp)
+        }
+        if trimmed.hasPrefix("[JDWP stderr] ") {
+            return formatStderr(source: .jdwp, text: String(trimmed.dropFirst(14)), timestamp: timestamp)
         }
 
         var spans: [StyledLogSpan] = []
@@ -290,6 +354,7 @@ public enum LogPrettyFormatter {
         case .timestamp:    return "\u{1B}[90m"          // bright black / gray
         case .badgeGDB:     return "\u{1B}[1;36m"        // bold cyan
         case .badgeLLDB:    return "\u{1B}[1;35m"        // bold magenta
+        case .badgeJDWP:    return "\u{1B}[1;93m"        // bold bright yellow (JVM amber)
         case .badgeMonitor: return "\u{1B}[1;34m"        // bold blue
         case .badgeTarget:  return "\u{1B}[1;32m"        // bold green
         case .badgeSystem:  return "\u{1B}[1;33m"        // bold yellow
@@ -309,6 +374,85 @@ public enum LogPrettyFormatter {
         case .nullValue:    return "\u{1B}[90m"          // gray
         case .punctuation:  return "\u{1B}[90m"          // gray
         case .dimmed:       return "\u{1B}[2;37m"        // dim white
+        }
+    }
+
+    // MARK: - JDWP Header Formatting
+
+    private static func appendJDWPSummaryHeader(_ dict: [String: Any], into spans: inout [StyledLogSpan]) {
+        let type = (dict["type"] as? String) ?? ""
+        let id = dict["id"] as? Int
+        let cmdName = (dict["name"] as? String) ?? "JDWP"
+        let bytes = dict["bytes"] as? Int
+
+        switch type {
+        case "handshake":
+            let target = (dict["target"] as? String) ?? ""
+            let status = (dict["status"] as? String) ?? "JDWP-Handshake"
+            spans.append(StyledLogSpan("handshake", kind: .dimmed))
+            if !target.isEmpty {
+                spans.append(StyledLogSpan("  ", kind: .plain))
+                spans.append(StyledLogSpan(target, kind: .string))
+            }
+            spans.append(StyledLogSpan("  ", kind: .plain))
+            spans.append(StyledLogSpan(status, kind: .statusOK))
+
+        case "request":
+            spans.append(StyledLogSpan("req", kind: .dimmed))
+            if let id {
+                spans.append(StyledLogSpan(" #\(id)", kind: .number))
+            }
+            spans.append(StyledLogSpan("  ", kind: .plain))
+            spans.append(StyledLogSpan(cmdName, kind: .command))
+            if let set = dict["set"] as? Int, let cmd = dict["command"] as? Int {
+                spans.append(StyledLogSpan(" (\(set),\(cmd))", kind: .dimmed))
+            }
+            if let bytes {
+                spans.append(StyledLogSpan("  [\(bytes)B]", kind: .number))
+            }
+
+        case "reply":
+            let err = (dict["error"] as? Int) ?? 0
+            let errName = (dict["errorName"] as? String) ?? ""
+            spans.append(StyledLogSpan("res", kind: .dimmed))
+            if let id {
+                spans.append(StyledLogSpan(" #\(id)", kind: .number))
+            }
+            spans.append(StyledLogSpan("  ", kind: .plain))
+            spans.append(StyledLogSpan(cmdName, kind: .command))
+            spans.append(StyledLogSpan("  ", kind: .plain))
+            if err == 0 {
+                spans.append(StyledLogSpan("OK", kind: .statusOK))
+            } else {
+                let errLabel = errName.isEmpty ? "ERROR \(err)" : "ERROR \(err) (\(errName))"
+                spans.append(StyledLogSpan(errLabel, kind: .statusError))
+            }
+            if let bytes {
+                spans.append(StyledLogSpan("  [\(bytes)B]", kind: .number))
+            }
+
+        case "event":
+            let events = (dict["events"] as? [String]) ?? []
+            spans.append(StyledLogSpan("evt", kind: .dimmed))
+            if let id, id != 0 {
+                spans.append(StyledLogSpan(" #\(id)", kind: .number))
+            }
+            spans.append(StyledLogSpan("  ", kind: .plain))
+            spans.append(StyledLogSpan(cmdName, kind: .command))
+            if !events.isEmpty {
+                let summary = events.joined(separator: ",")
+                let warnEvents = Set(["BREAKPOINT", "SINGLE_STEP", "VM_DEATH", "EXCEPTION"])
+                let evtKind: LogTokenKind = events.contains(where: warnEvents.contains) ? .statusWarn : .string
+                spans.append(StyledLogSpan(" [", kind: .punctuation))
+                spans.append(StyledLogSpan(summary, kind: evtKind))
+                spans.append(StyledLogSpan("]", kind: .punctuation))
+            }
+            if let bytes {
+                spans.append(StyledLogSpan("  [\(bytes)B]", kind: .number))
+            }
+
+        default:
+            spans.append(StyledLogSpan(cmdName, kind: .command))
         }
     }
 
@@ -720,10 +864,10 @@ public enum LogPrettyFormatter {
         outer: while i < chars.count {
             let ch = chars[i]
 
-            // Prompts: (gdb), (lldb), (qemu)
+            // Prompts: (gdb), (lldb), (jdwp), (qemu)
             if ch == "(" {
                 let tail = String(chars[i..<min(chars.count, i + 7)])
-                for p in ["(gdb)", "(lldb)", "(qemu)"] {
+                for p in ["(gdb)", "(lldb)", "(jdwp)", "(qemu)"] {
                     if tail.hasPrefix(p) {
                         flushBuffer()
                         spans.append(StyledLogSpan(p, kind: .prompt))

@@ -113,4 +113,27 @@ final class BackendJDWPTests: XCTestCase {
         XCTAssertTrue(desc.capabilities.contains(.mixedDisassembly))
         XCTAssertTrue(desc.capabilities.contains(.rawConsole))
     }
+
+    func testProtocolDescriberForRequestReplyAndEvent() {
+        let req = JDWPPacket(id: 5, commandSet: 11, command: 6, payload: Data([0x01, 0x02]))
+        let reqJSON = JDWPProtocolDescriber.packetJSON(packet: req, commandInfo: (11, 6))
+        XCTAssertTrue(reqJSON.contains("\"ThreadReference.Frames\""))
+        XCTAssertTrue(reqJSON.contains("\"type\":\"request\""))
+        XCTAssertTrue(reqJSON.contains("\"01 02\""))
+
+        let reply = JDWPPacket(id: 5, errorCode: 503, payload: Data())
+        let replyJSON = JDWPProtocolDescriber.packetJSON(packet: reply, commandInfo: (11, 6))
+        XCTAssertTrue(replyJSON.contains("\"type\":\"reply\""))
+        XCTAssertTrue(replyJSON.contains("\"error\":503"))
+        XCTAssertTrue(replyJSON.contains("\"INVALID_INDEX\""))
+
+        var evtPayload = JDWPWriter()
+        evtPayload.writeByte(2) // suspendAll
+        evtPayload.writeInt32(1)
+        evtPayload.writeByte(2) // BREAKPOINT
+        let evt = JDWPPacket(id: 0, commandSet: 64, command: 100, payload: evtPayload.data)
+        let evtJSON = JDWPProtocolDescriber.packetJSON(packet: evt, commandInfo: (64, 100))
+        XCTAssertTrue(evtJSON.contains("\"type\":\"event\""))
+        XCTAssertTrue(evtJSON.contains("BREAKPOINT"))
+    }
 }

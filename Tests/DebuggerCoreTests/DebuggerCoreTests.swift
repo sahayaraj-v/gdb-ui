@@ -194,9 +194,24 @@ final class DebuggerCoreTests: XCTestCase {
         let routed = LogPrettyFormatter.formatConsoleEntry(stream: .log, text: "[DAP <<<] \(dapPayload)\n")
         XCTAssertTrue(routed.contains(where: { $0.kind == .badgeLLDB }))
 
+        // JDWP wire packet pretty-printing & console routing
+        let jdwpReqPayload = #"{"bytes":12,"command":6,"id":9,"name":"ThreadReference.Frames","set":11,"type":"request"}"#
+        let jdwpReqSpans = LogPrettyFormatter.formatJDWP(direction: ">>>", payload: jdwpReqPayload, timestamp: nil, prettyPrint: true)
+        let jdwpReqPlain = LogPrettyFormatter.renderPlain(jdwpReqSpans)
+        XCTAssertTrue(jdwpReqPlain.contains("[JDWP] >>> req #9  ThreadReference.Frames (11,6)  [12B]"))
+        XCTAssertTrue(jdwpReqSpans.contains(where: { $0.kind == .badgeJDWP }))
+
+        let jdwpErrPayload = #"{"bytes":0,"command":6,"error":503,"errorName":"INVALID_INDEX","id":9,"name":"ThreadReference.Frames","set":11,"type":"reply"}"#
+        let jdwpErrSpans = LogPrettyFormatter.formatConsoleEntry(stream: .log, text: "[JDWP <<<] \(jdwpErrPayload)\n", prettyPrint: true)
+        XCTAssertTrue(jdwpErrSpans.contains(where: { $0.kind == .badgeJDWP }))
+        XCTAssertTrue(jdwpErrSpans.contains(where: { $0.kind == .statusError && $0.text == "ERROR 503 (INVALID_INDEX)" }))
+
         let promptSpans = LogPrettyFormatter.formatConsoleEntry(stream: .debugger, text: "(lldb) memory read 0x100003f40\n")
         XCTAssertTrue(promptSpans.contains(where: { $0.kind == .prompt && $0.text == "(lldb)" }))
         XCTAssertTrue(promptSpans.contains(where: { $0.kind == .address && $0.text == "0x100003f40" }))
+
+        let jdwpPromptSpans = LogPrettyFormatter.formatConsoleEntry(stream: .debugger, text: "(jdwp) locals\n")
+        XCTAssertTrue(jdwpPromptSpans.contains(where: { $0.kind == .prompt && $0.text == "(jdwp)" }))
     }
 
     func testSourceHoverExpressionExtraction() {
