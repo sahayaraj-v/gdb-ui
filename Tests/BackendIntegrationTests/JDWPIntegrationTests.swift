@@ -34,7 +34,7 @@ final class JDWPIntegrationTests: XCTestCase {
             transport: .remoteTCP,
             host: "127.0.0.1",
             port: target.port,
-            architecture: .jvmBytecode
+            architecture: .jvm
         )
         let okResult = await backend.testConnection(config: okConfig)
         XCTAssertTrue(okResult.success, "Expected JDWP probe to succeed: \(okResult.summary)")
@@ -44,7 +44,7 @@ final class JDWPIntegrationTests: XCTestCase {
             transport: .remoteTCP,
             host: "127.0.0.1",
             port: 1,
-            architecture: .jvmBytecode
+            architecture: .jvm
         )
         let badResult = await backend.testConnection(config: badConfig)
         XCTAssertFalse(badResult.success, "Expected JDWP probe on closed port to fail")
@@ -71,7 +71,7 @@ final class JDWPIntegrationTests: XCTestCase {
             transport: .remoteTCP,
             host: "127.0.0.1",
             port: target.port,
-            architecture: .jvmBytecode
+            architecture: .jvm
         )
 
         let backend = JDWPBackend()
@@ -89,7 +89,7 @@ final class JDWPIntegrationTests: XCTestCase {
             evalExpression: "stats.baseTag",
             evalExpectedSubstring: "42",
             supportsStepInstruction: true,
-            architecture: .jvmBytecode,
+            architecture: .jvm,
             continueToExitAfterContract: true,
             runConnectionProbe: false
         )
@@ -100,7 +100,7 @@ final class JDWPIntegrationTests: XCTestCase {
             timeoutSeconds: 15.0
         )
         XCTAssertTrue(session.prefersSourceFirst)
-        XCTAssertEqual(session.architecture, .jvmBytecode)
+        XCTAssertEqual(session.architecture, .jvm)
     }
 
     func testJDWPArrayExpansionAddressBreakpointClassExcludeAndConsoleSteps() async throws {
@@ -131,7 +131,7 @@ final class JDWPIntegrationTests: XCTestCase {
                     transport: .remoteTCP,
                     host: "127.0.0.1",
                     port: target.port,
-                    architecture: .jvmBytecode
+                    architecture: .jvm
                 )
                 _ = try await backend.connect(config: config)
                 await collector.clearPendingStops()
@@ -256,7 +256,7 @@ final class JDWPIntegrationTests: XCTestCase {
                     transport: .remoteTCP,
                     host: "127.0.0.1",
                     port: target.port,
-                    architecture: .jvmBytecode
+                    architecture: .jvm
                 ))
                 await collector.clearPendingStops()
                 _ = try await backend.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(partitionLine)"))

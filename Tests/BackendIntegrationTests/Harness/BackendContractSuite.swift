@@ -69,8 +69,10 @@ enum BackendContractSuite {
                 let attachment = XCTAttachment(string: log)
                 attachment.name = "\(name)-wire-log.txt"
                 attachment.lifetime = .keepAlways
-                XCTContext.runActivity(named: "\(name) Failure Diagnostics") { activity in
-                    activity.add(attachment)
+                await MainActor.run {
+                    XCTContext.runActivity(named: "\(name) Failure Diagnostics") { activity in
+                        activity.add(attachment)
+                    }
                 }
             }
             throw error

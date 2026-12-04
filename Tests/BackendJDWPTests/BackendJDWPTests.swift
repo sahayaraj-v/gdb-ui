@@ -92,7 +92,7 @@ final class BackendJDWPTests: XCTestCase {
         XCTAssertEqual(decoded[5].sourceLine, 13)
         XCTAssertEqual(decoded[6].mnemonic, "ireturn")
 
-        let items = decoded.map { DisassemblyItem(kind: .instruction($0)) }
+        let items = decoded.map { DisassemblyItem(instruction: $0) }
         let arrows = BranchAnalyzer.analyze(
             items: items,
             architecture: .jvm,

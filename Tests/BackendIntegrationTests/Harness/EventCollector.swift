@@ -8,17 +8,32 @@ actor EventCollector {
     private var runningCount: Int = 0
     private var consoleBuffer: String = ""
     private var pumpTask: Task<Void, Never>?
+    private var isStopped: Bool = false
 
     init(backend: any DebuggerBackend) {
-        self.pumpTask = Task { [weak self] in
-            for await event in backend.events {
+        let stream = backend.events
+        let task = Task { [weak self] in
+            for await event in stream {
                 guard let self else { break }
                 await self.ingest(event)
             }
         }
+        Task { [weak self] in
+            await self?.setPumpTask(task)
+        }
+    }
+
+    private func setPumpTask(_ task: Task<Void, Never>) {
+        if isStopped {
+            task.cancel()
+            return
+        }
+        pumpTask?.cancel()
+        pumpTask = task
     }
 
     func stop() {
+        isStopped = true
         pumpTask?.cancel()
         pumpTask = nil
         let pending = stopWaiters
