@@ -550,10 +550,34 @@ public actor JDWPBackend: DebuggerBackend {
         let tid = threadID.flatMap(UInt64.init) ?? currentThreadID
         guard tid != 0 else { return [] }
 
+        // 1. Query ThreadReference.FrameCount (CmdSet 11, Cmd 7) first.
+        // Calling Frames when frameCount == 0 (e.g. VM suspended before main() or native system thread)
+        // returns JDWP 503 (INVALID_INDEX), and passing length > remaining frames returns 504 (INVALID_LENGTH).
+        var fcW = JDWPWriter()
+        fcW.writeID(tid, size: idSizes.objectIDSize)
+        let fcReply = try await transport.sendCommand(set: 11, command: 7, payload: fcW.data)
+        if fcReply.errorCode == 13 || fcReply.errorCode == 15 || fcReply.errorCode == 10 {
+            // THREAD_NOT_SUSPENDED (13), THREAD_NOT_ALIVE (15), INVALID_THREAD (10)
+            return []
+        }
+        guard fcReply.errorCode == 0 else {
+            throw BackendError.commandFailed(command: "JDWP(11,7)", message: "JDWP error \(fcReply.errorCode)")
+        }
+        var fcReader = JDWPReader(fcReply.payload)
+        let totalFrames = Int(try fcReader.readInt32())
+        guard totalFrames > 0, range.lowerBound < totalFrames, range.count > 0 else {
+            if range.lowerBound == 0 {
+                cachedFrames = []
+            }
+            return []
+        }
+
+        let clampedLength = min(range.count, totalFrames - range.lowerBound)
+
         var w = JDWPWriter()
         w.writeID(tid, size: idSizes.objectIDSize)
         w.writeInt32(Int32(range.lowerBound))
-        w.writeInt32(Int32(range.count))
+        w.writeInt32(Int32(clampedLength))
 
         let reply = try await sendChecked(set: 11, command: 6, payload: w.data) // ThreadReference.Frames
         var reader = JDWPReader(reply.payload)
@@ -635,7 +659,14 @@ public actor JDWPBackend: DebuggerBackend {
         w.writeID(frame.classID, size: idSizes.referenceTypeIDSize)
         w.writeID(frame.methodID, size: idSizes.methodIDSize)
 
-        let reply = try await sendChecked(set: 6, command: 3, payload: w.data) // Method.Bytecodes
+        let reply = try await transport.sendCommand(set: 6, command: 3, payload: w.data) // Method.Bytecodes
+        if reply.errorCode == 511 || reply.errorCode == 101 || reply.errorCode == 99 {
+            // NATIVE_METHOD (511), ABSENT_INFORMATION (101), NOT_IMPLEMENTED (99)
+            return []
+        }
+        guard reply.errorCode == 0 else {
+            throw BackendError.commandFailed(command: "JDWP(6,3)", message: "JDWP error \(reply.errorCode)")
+        }
         var reader = JDWPReader(reply.payload)
         let len = Int(try reader.readInt32())
         let bytes = try reader.readBytes(len)
@@ -756,6 +787,7 @@ public actor JDWPBackend: DebuggerBackend {
         }
 
         var activeSlots: [SlotInfo] = []
+        var seenSlots = Set<Int32>()
         for _ in 0..<slotCount {
             let codeIndex = try vtReader.readUInt64()
             let name = try vtReader.readString()
@@ -763,7 +795,10 @@ public actor JDWPBackend: DebuggerBackend {
             let length = try vtReader.readUInt32()
             let slot = try vtReader.readInt32()
             if name == "this" { continue }
-            if frame.codeIndex >= codeIndex && frame.codeIndex <= codeIndex &+ UInt64(length) {
+            let inRange = length > 0
+                ? (frame.codeIndex >= codeIndex && frame.codeIndex < codeIndex &+ UInt64(length))
+                : (frame.codeIndex == codeIndex)
+            if inRange && seenSlots.insert(slot).inserted {
                 let tag = sig.utf8.first ?? UInt8(ascii: "L")
                 activeSlots.append(SlotInfo(name: name, signature: sig, slot: slot, tag: tag))
             }
@@ -781,7 +816,29 @@ public actor JDWPBackend: DebuggerBackend {
             gvW.writeByte(s.tag)
         }
 
-        let gvReply = try await sendChecked(set: 16, command: 1, payload: gvW.data)
+        let gvReply = try await transport.sendCommand(set: 16, command: 1, payload: gvW.data)
+        if gvReply.errorCode == 35 || gvReply.errorCode == 34 || gvReply.errorCode == 30 {
+            // Fallback per-slot if any single slot was invalid (INVALID_SLOT 35 / OPAQUE_FRAME 32 / etc.)
+            for s in activeSlots {
+                var oneW = JDWPWriter()
+                oneW.writeID(frame.threadID, size: idSizes.objectIDSize)
+                oneW.writeID(frame.frameID, size: idSizes.frameIDSize)
+                oneW.writeInt32(1)
+                oneW.writeInt32(s.slot)
+                oneW.writeByte(s.tag)
+                if let oneRep = try? await sendChecked(set: 16, command: 1, payload: oneW.data) {
+                    var r = JDWPReader(oneRep.payload)
+                    let cnt = (try? r.readInt32()) ?? 0
+                    if cnt >= 1, let node = try? await readTaggedValue(from: &r, name: s.name, fallbackType: Self.formatJavaType(s.signature)) {
+                        nodes.append(node)
+                    }
+                }
+            }
+            return nodes
+        }
+        guard gvReply.errorCode == 0 else {
+            throw BackendError.commandFailed(command: "JDWP(16,1)", message: "JDWP error \(gvReply.errorCode)")
+        }
         var gvReader = JDWPReader(gvReply.payload)
         let valCount = Int(try gvReader.readInt32())
         for idx in 0..<min(valCount, activeSlots.count) {
