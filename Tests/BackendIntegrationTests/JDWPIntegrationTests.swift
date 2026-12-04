@@ -1,0 +1,295 @@
+import XCTest
+import DebuggerCore
+@testable import BackendJDWP
+
+final class JDWPIntegrationTests: XCTestCase {
+
+    private func compileFixture(javac: String, into workspace: TemporaryWorkspace) throws -> (sourcePath: String, classesDir: String) {
+        let sourcePath = try ToolchainProbe.fixturePath("java_sort/QuickSort.java")
+        try TargetProcessLauncher.compileJava(
+            javac: javac,
+            sourcePath: sourcePath,
+            outputDirectory: workspace.path
+        )
+        return (sourcePath, workspace.path)
+    }
+
+    func testJDWPConnectionProbeAndInvalidPort() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-probe")
+        let (_, classesDir) = try compileFixture(javac: javaTools.javac, into: workspace)
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let okConfig = TargetConnectionConfig(
+            backendID: "jdwp",
+            transport: .remoteTCP,
+            host: "127.0.0.1",
+            port: target.port,
+            architecture: .jvmBytecode
+        )
+        let okResult = await backend.testConnection(config: okConfig)
+        XCTAssertTrue(okResult.success, "Expected JDWP probe to succeed: \(okResult.summary)")
+
+        let badConfig = TargetConnectionConfig(
+            backendID: "jdwp",
+            transport: .remoteTCP,
+            host: "127.0.0.1",
+            port: 1,
+            architecture: .jvmBytecode
+        )
+        let badResult = await backend.testConnection(config: badConfig)
+        XCTAssertFalse(badResult.success, "Expected JDWP probe on closed port to fail")
+    }
+
+    func testJDWPFullContractAndInheritanceAndBytecodeStepping() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-contract")
+        let (sourcePath, classesDir) = try compileFixture(javac: javaTools.javac, into: workspace)
+        let partitionLine = try ToolchainProbe.findMarkerLine("BP_PARTITION", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let config = TargetConnectionConfig(
+            backendID: "jdwp",
+            transport: .remoteTCP,
+            host: "127.0.0.1",
+            port: target.port,
+            architecture: .jvmBytecode
+        )
+
+        let backend = JDWPBackend()
+        // QuickSort class isn't loaded yet at VM_START, so QuickSort.java:<partitionLine>
+        // exercises deferred CLASS_PREPARE breakpoint resolution as well.
+        let expectation = ContractExpectation(
+            config: config,
+            primaryBreakpoint: BreakpointSpec(kind: .software, location: "QuickSort.java:\(partitionLine)"),
+            expectedFunctionAtPrimary: "partition",
+            expectedCallerFunction: "quicksort",
+            expectedLocalNames: ["arr", "low", "high", "stats"],
+            expandableVariableName: "stats",
+            expectedChildName: "baseTag",
+            watchExpression: "stats.label",
+            evalExpression: "stats.baseTag",
+            evalExpectedSubstring: "42",
+            supportsStepInstruction: true,
+            architecture: .jvmBytecode,
+            continueToExitAfterContract: true,
+            runConnectionProbe: false
+        )
+
+        let session = try await BackendContractSuite.verifyFullLifecycle(
+            backend: backend,
+            expectation: expectation,
+            timeoutSeconds: 15.0
+        )
+        XCTAssertTrue(session.prefersSourceFirst)
+        XCTAssertEqual(session.architecture, .jvmBytecode)
+    }
+
+    func testJDWPArrayExpansionAddressBreakpointClassExcludeAndConsoleSteps() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-features")
+        let (sourcePath, classesDir) = try compileFixture(javac: javaTools.javac, into: workspace)
+        let beforePrintLine = try ToolchainProbe.findMarkerLine("BP_BEFORE_PRINT", inFile: sourcePath)
+        let callSortLine = try ToolchainProbe.findMarkerLine("BP_CALL_QUICKSORT", inFile: sourcePath)
+        let swapDoneLine = try ToolchainProbe.findMarkerLine("BP_SWAP_DONE", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let collector = EventCollector(backend: backend)
+
+        do {
+            try await BackendContractSuite.runWithFailureLog(collector: collector, name: "jdwp-features") {
+                let config = TargetConnectionConfig(
+                    backendID: "jdwp",
+                    transport: .remoteTCP,
+                    host: "127.0.0.1",
+                    port: target.port,
+                    architecture: .jvmBytecode
+                )
+                _ = try await backend.connect(config: config)
+                await collector.clearPendingStops()
+
+                // 1. Hit BP_BEFORE_PRINT (System.out.println), then verify Step Into skips JDK internals via ClassExclude.
+                _ = try await backend.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(beforePrintLine)"))
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+
+                await collector.clearPendingStops()
+                try await backend.stepInto(granularity: .sourceLine)
+                _ = try await collector.awaitStopped(timeoutSeconds: 12.0)
+                let postPrintFrames = try await backend.fetchStackFrames(threadID: nil, range: 0..<8)
+                XCTAssertEqual(postPrintFrames.first?.functionName, "QuickSort.main")
+                if let line = postPrintFrames.first?.location?.line {
+                    XCTAssertEqual(line, callSortLine)
+                }
+
+                // 2. Step Into quicksort() -> partition(), verify int[] array expansion & dotted index eval.
+                _ = try await backend.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(swapDoneLine)"))
+                await collector.clearPendingStops()
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+
+                let locals = try await backend.fetchLocals(threadID: nil, frameIndex: 0)
+                let arrNode = try XCTUnwrap(locals.first(where: { $0.name == "arr" }))
+                let arrChildren = try await backend.expandVariable(id: arrNode.id)
+                XCTAssertEqual(arrChildren.count, 6)
+                XCTAssertEqual(arrChildren.first?.name, "[0]")
+
+                let elem0 = try await backend.evaluateExpression("arr[0]", frameIndex: 0)
+                XCTAssertFalse(elem0.value.isEmpty)
+
+                // 3. Test console `ni` and `si` bytecode stepping commands.
+                await collector.clearPendingStops()
+                let niOut = try await backend.executeConsoleCommand("ni")
+                XCTAssertTrue(niOut.contains("Bytecode"), "Unexpected ni output: \(niOut)")
+                _ = try await collector.awaitStopped(timeoutSeconds: 10.0)
+
+                await collector.clearPendingStops()
+                let siOut = try await backend.executeConsoleCommand("si")
+                XCTAssertTrue(siOut.contains("Bytecode"), "Unexpected si output: \(siOut)")
+                _ = try await collector.awaitStopped(timeoutSeconds: 10.0)
+
+                // 4. Test *0x... bytecode address breakpoint from disassembly items.
+                let frames = try await backend.fetchStackFrames(threadID: nil, range: 0..<4)
+                let currentPC = try XCTUnwrap(frames.first?.address)
+                let disasm = try await backend.disassemble(
+                    range: .aroundAddress(currentPC, bytesBefore: 0, bytesAfter: 64),
+                    mode: .assemblyOnly
+                )
+                let nextBytecodeAddr = disasm.compactMap { item -> Address? in
+                    if case .instruction(let ins) = item.kind, ins.address.rawValue > currentPC.rawValue {
+                        return ins.address
+                    }
+                    return nil
+                }.first
+                if let addr = nextBytecodeAddr {
+                    let addrBP = try await backend.addBreakpoint(BreakpointSpec(location: "*\(addr.shortHex)"))
+                    XCTAssertEqual(addrBP.address, addr)
+                    try await backend.removeBreakpoint(id: addrBP.id)
+                }
+
+                // 5. Run cleanly to VM_DEATH.
+                let bps = try await backend.listBreakpoints()
+                for bp in bps {
+                    try await backend.removeBreakpoint(id: bp.id)
+                }
+                await collector.clearPendingStops()
+                try await backend.continueExecution()
+                _ = try await collector.awaitExited(timeoutSeconds: 12.0)
+
+                try await backend.disconnect(killTarget: false)
+                await collector.stop()
+            }
+        } catch {
+            await collector.stop()
+            try? await backend.disconnect(killTarget: true)
+            throw error
+        }
+    }
+
+    func testJDWPDifferentialParityWithJDBOracle() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools(),
+              let jdb = javaTools.jdb
+        else {
+            throw XCTSkip("JDK with javac/java/jdb required for differential oracle test")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-oracle")
+        let (sourcePath, classesDir) = try compileFixture(javac: javaTools.javac, into: workspace)
+        let partitionLine = try ToolchainProbe.findMarkerLine("BP_PARTITION", inFile: sourcePath)
+
+        // 1. Capture reference snapshot using real `jdb`.
+        let oracle = try CLIOracle.runJDBSnapshot(
+            jdb: jdb,
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "QuickSort",
+            methodName: "QuickSort.partition"
+        )
+        XCTAssertTrue(
+            oracle.frameFunctions.contains(where: { $0.contains("QuickSort.partition") }),
+            "jdb oracle frames did not include QuickSort.partition: \(oracle.rawOutput)"
+        )
+
+        // 2. Capture snapshot from JDWPBackend at QuickSort.partition entry.
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let collector = EventCollector(backend: backend)
+
+        do {
+            try await BackendContractSuite.runWithFailureLog(collector: collector, name: "jdwp-oracle") {
+                _ = try await backend.connect(config: TargetConnectionConfig(
+                    backendID: "jdwp",
+                    transport: .remoteTCP,
+                    host: "127.0.0.1",
+                    port: target.port,
+                    architecture: .jvmBytecode
+                ))
+                await collector.clearPendingStops()
+                _ = try await backend.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(partitionLine)"))
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+
+                let frames = try await backend.fetchStackFrames(threadID: nil, range: 0..<16)
+                let locals = try await backend.fetchLocals(threadID: nil, frameIndex: 0)
+
+                // Compare user stack frames & primitive arguments between JDWPBackend and jdb oracle.
+                let backendFunctions = frames.map(\.functionName)
+                for expectedFn in ["QuickSort.partition", "QuickSort.quicksort", "QuickSort.main"] {
+                    XCTAssertTrue(backendFunctions.contains(expectedFn), "JDWP missing \(expectedFn) in \(backendFunctions)")
+                    XCTAssertTrue(
+                        oracle.frameFunctions.contains(where: { $0.contains(expectedFn) }),
+                        "jdb oracle missing \(expectedFn) in \(oracle.frameFunctions)"
+                    )
+                }
+
+                for key in ["low", "high"] {
+                    let backendVal = locals.first(where: { $0.name == key })?.value
+                    let oracleVal = oracle.locals[key]
+                    XCTAssertNotNil(backendVal, "JDWP missing local '\(key)'")
+                    XCTAssertEqual(backendVal, oracleVal, "Mismatch between JDWPBackend and jdb for '\(key)'")
+                }
+
+                try await backend.disconnect(killTarget: true)
+                await collector.stop()
+            }
+        } catch {
+            await collector.stop()
+            try? await backend.disconnect(killTarget: true)
+            throw error
+        }
+    }
+}

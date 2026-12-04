@@ -94,6 +94,20 @@ let package = Package(
             name: "BackendJDWPTests",
             dependencies: ["BackendJDWP", "DebuggerCore"],
             path: "Tests/BackendJDWPTests"
+        ),
+        .testTarget(
+            name: "BackendIntegrationTests",
+            dependencies: [
+                "DebuggerCore",
+                "BackendMock",
+                "BackendGDBMI3",
+                "BackendLLDB",
+                "BackendJDWP"
+            ],
+            path: "Tests/BackendIntegrationTests",
+            resources: [
+                .copy("Fixtures")
+            ]
         )
     ]
 )
