@@ -29,6 +29,7 @@ public actor LLDBBackend: DebuggerBackend {
     private var currentArch: TargetArchitecture = .aarch64
     private var currentThreadID: Int = 1
     private var frameIDByIndex: [Int: Int] = [:]
+    private var supportsWriteMemoryRequest = false
 
     // Handshake waiters used during connect()
     private var initializedWaiter: CheckedContinuation<Void, Never>?
@@ -213,6 +214,7 @@ public actor LLDBBackend: DebuggerBackend {
         guard initResp.success else {
             throw BackendError.commandFailed(command: "initialize", message: initResp.errorMessage)
         }
+        supportsWriteMemoryRequest = initResp.body["supportsWriteMemoryRequest"]?.boolValue ?? false
 
         // 2. DAP launch (runs concurrently with initialized -> configurationDone handshake)
         let parsedArgs = Self.splitShellArgs(config.executableArgs)
@@ -281,6 +283,7 @@ public actor LLDBBackend: DebuggerBackend {
         await transport.stop()
         isConnected = false
         hasExited = false
+        supportsWriteMemoryRequest = false
         frameIDByIndex.removeAll()
         managedBreakpoints.removeAll()
         activeWatches.removeAll()
@@ -745,13 +748,21 @@ public actor LLDBBackend: DebuggerBackend {
     }
 
     public func writeMemory(address: Address, bytes: Data) async throws {
-        let resp = try await transport.sendRequest("writeMemory", arguments: [
-            "memoryReference": .string(address.shortHex),
-            "offset": .int(0),
-            "data": .string(bytes.base64EncodedString())
-        ])
-        guard resp.success else {
-            throw BackendError.commandFailed(command: "writeMemory", message: resp.errorMessage)
+        guard !bytes.isEmpty else { return }
+        if supportsWriteMemoryRequest {
+            let resp = try await transport.sendRequest("writeMemory", arguments: [
+                "memoryReference": .string(address.shortHex),
+                "offset": .int(0),
+                "data": .string(bytes.base64EncodedString())
+            ])
+            guard resp.success else {
+                throw BackendError.commandFailed(command: "writeMemory", message: resp.errorMessage)
+            }
+        } else {
+            // Apple's lldb-dap (Xcode 16 / lldb-1700) does not advertise supportsWriteMemoryRequest
+            // and terminates the debug session on raw DAP writeMemory requests; use LLDB CLI `memory write`.
+            let byteTokens = bytes.map { String(format: "0x%02x", $0) }.joined(separator: " ")
+            _ = try await executeConsoleCommand("memory write \(address.shortHex) \(byteTokens)")
         }
     }
 
