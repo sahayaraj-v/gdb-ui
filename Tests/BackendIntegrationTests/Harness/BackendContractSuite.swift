@@ -193,8 +193,9 @@ enum BackendContractSuite {
                 }
 
                 if let watchExpr = expectation.watchExpression {
-                    let watchNode = try await XCTUnwrap(
-                        try await backend.createWatch(expression: watchExpr, threadID: activeThreadID, frameIndex: 0),
+                    let createdWatch = try await backend.createWatch(expression: watchExpr, threadID: activeThreadID, frameIndex: 0)
+                    let watchNode = try XCTUnwrap(
+                        createdWatch,
                         "[\(backend.id)] Expected non-nil watch node for '\(watchExpr)'",
                         file: file,
                         line: line

@@ -42,18 +42,28 @@ public enum SessionStatus: Equatable, Sendable {
     }
 }
 
-public enum WorkspacePerspective: String, CaseIterable, Identifiable, Sendable {
-    case sourceFirst = "Source"
-    case hybrid = "Hybrid"
-    case reversing = "Reversing"
+public enum WorkspacePerspective: Int, CaseIterable, Identifiable, Sendable {
+    case sourceFirst = 1
+    case hybrid = 2
+    case reversing = 3
 
-    public var id: String { rawValue }
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .sourceFirst: return "Source"
+        case .hybrid: return "Hybrid"
+        case .reversing: return "Low-Level"
+        }
+    }
+
+    public var shortcutHint: String { "⌘\(rawValue)" }
 }
 
 public enum BottomDrawerTab: String, CaseIterable, Identifiable, Sendable {
-    case hex = "Memory (Hex)"
-    case stack = "Stack Memory"
-    case console = "Console & Logs"
+    case hex = "Hex Dump"
+    case stack = "Stack"
+    case console = "Console"
     case breakpoints = "Breakpoints"
     case memoryMap = "Memory Map"
 
@@ -367,7 +377,7 @@ public final class DebugStore {
 
     public func selectFrame(_ frame: StackFrame) {
         selectedFrameIndex = frame.level
-        dispatchIntent(.selectFrame(threadID: frame.threadID ?? currentThreadID, frameIndex: frame.level))
+        dispatchIntent(.selectFrame(threadID: currentThreadID, frameIndex: frame.level))
     }
 
     // MARK: - Disassembly & Navigation
@@ -670,7 +680,7 @@ public final class DebugStore {
             if let frame = frames.first(where: { $0.level == frameIdx }) ?? frames.first {
                 self.activePC = frame.address
                 self.activeCodeLocation = frame.codeLocation
-                self.pcSourceFile = frame.location?.bestPath
+                self.pcSourceFile = frame.location?.fullPath
             }
 
         case .disassemblyChanged(let items, let arrows, let activeLoc, let canBack, let canForward, let isLoading):
@@ -836,11 +846,11 @@ public final class DebugStore {
         self.sourceSearchRoots = snap.searchRoots
         self.isApplyingFromAdapter = false
 
-        applyOpenSourceTabs(snap.openSourceTabs, activeTabID: snap.activeTabID, activeLocation: snap.activeSourceLocation)
+        applyOpenSourceTabs(snap.openSourceTabs, activeTabID: snap.activeSourceTabID, activeLocation: snap.activeSourceLocation)
 
         let focusedFrame = snap.frames.first(where: { $0.level == snap.selectedFrameIndex }) ?? snap.frames.first
         self.activePC = focusedFrame?.address ?? snap.stopInfo?.address ?? snap.sessionInfo?.initialPC
-        self.pcSourceFile = focusedFrame?.location?.bestPath
+        self.pcSourceFile = focusedFrame?.location?.fullPath
         let spName = architecture.stackPointerRegister.lowercased()
         self.stackPointerAddress = snap.registers.first(where: { $0.name.lowercased() == spName })?.numericValue.map { Address($0) }
 
