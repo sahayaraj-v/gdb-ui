@@ -112,18 +112,18 @@ enum ToolchainProbe {
         return (clang, lldbDAP, lldb)
     }
 
-    static func workingGDBTools() -> (clang: String, gdb: String, gdbserver: String)? {
+    static func workingGDBTools() -> (clang: String, gdb: String, gdbserver: String?)? {
         guard let clang = findExecutable(named: ["clang", "gcc"]),
               let gdb = findExecutable(
                 named: ["gdb", "gdb-multiarch", "x86_64-elf-gdb", "aarch64-elf-gdb"],
                 extraPaths: GDBPathDetector.discoverInstalledBinaries()
               ),
-              let gdbserver = findExecutable(named: ["gdbserver"]),
               let check = try? runSync(executable: gdb, arguments: ["--version"], timeoutSeconds: 10.0),
               check.exitCode == 0
         else {
             return nil
         }
+        let gdbserver = findExecutable(named: ["gdbserver"])
         return (clang, gdb, gdbserver)
     }
 

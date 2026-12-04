@@ -1417,6 +1417,8 @@ public actor JDWPBackend: DebuggerBackend {
         }
 
         if shouldResumeAfterComposite && !didStopForUser && !hasExited {
+            cachedFrames.removeAll()
+            selectedFrameIndex = 0
             _ = try? await transport.sendCommand(set: 1, command: 9) // VirtualMachine.Resume
         }
     }

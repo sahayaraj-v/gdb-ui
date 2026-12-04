@@ -79,4 +79,42 @@ final class MockContractIntegrationTests: XCTestCase {
         try await backend.disconnect(killTarget: false)
         await collector.stop()
     }
+
+    func testMockStepOutConditionalBreakpointThreadSwitchAndInterrupt() async throws {
+        let backend = MockBackend()
+        let collector = EventCollector(backend: backend)
+
+        let config = TargetConnectionConfig(
+            backendID: "mock",
+            transport: .mockFixture,
+            architecture: .aarch64,
+            fixtureID: "aarch64-kernel-boot"
+        )
+        _ = try await backend.connect(config: config)
+        _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 5.0)
+        await collector.clearPendingStops()
+
+        let bp = try await backend.addBreakpoint(BreakpointSpec(location: "*0xffff800000102420"))
+        try await backend.setBreakpointCondition(id: bp.id, condition: "idx == 2")
+        let updated = try await backend.listBreakpoints()
+        XCTAssertEqual(updated.first(where: { $0.id == bp.id })?.condition, "idx == 2")
+
+        try await backend.selectThread(id: "2")
+        _ = try await collector.awaitStopped(reason: .paused, timeoutSeconds: 5.0)
+        let threads = try await backend.fetchThreads()
+        XCTAssertTrue(threads.first(where: { $0.id == "2" })?.isCurrent == true)
+
+        await collector.clearPendingStops()
+        try await backend.interrupt()
+        let pauseStop = try await collector.awaitStopped(reason: .paused, timeoutSeconds: 5.0)
+        XCTAssertEqual(pauseStop.reason, .paused)
+
+        await collector.clearPendingStops()
+        try await backend.stepOut()
+        let outStop = try await collector.awaitStopped(reason: .functionFinished, timeoutSeconds: 5.0)
+        XCTAssertEqual(outStop.reason, .functionFinished)
+
+        try await backend.disconnect(killTarget: false)
+        await collector.stop()
+    }
 }

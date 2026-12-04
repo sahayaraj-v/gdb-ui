@@ -3,14 +3,16 @@ import Foundation
 final class RunningTarget {
     let process: Process
     let port: Int
+    private let cleanup: (() -> Void)?
 
-    init(process: Process, port: Int) {
+    init(process: Process, port: Int, cleanup: (() -> Void)? = nil) {
         self.process = process
         self.port = port
+        self.cleanup = cleanup
     }
 
     func stop() {
-        process.stdoutReadCleanup?()
+        cleanup?()
         if process.isRunning {
             process.terminate()
             let deadline = Date().addingTimeInterval(2.0)
@@ -25,14 +27,6 @@ final class RunningTarget {
 
     deinit {
         stop()
-    }
-}
-
-private extension Process {
-    private static var cleanupKey: UInt8 = 0
-    var stdoutReadCleanup: (() -> Void)? {
-        get { objc_getAssociatedObject(self, &Self.cleanupKey) as? (() -> Void) }
-        set { objc_setAssociatedObject(self, &Self.cleanupKey, newValue, .OBJC_ASSOCIATION_COPY_NONATOMIC) }
     }
 }
 
@@ -112,7 +106,7 @@ enum TargetProcessLauncher {
             handleChunk(data)
         }
 
-        proc.stdoutReadCleanup = {
+        let cleanup: () -> Void = {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
         }
@@ -126,23 +120,25 @@ enum TargetProcessLauncher {
         lock.unlock()
 
         guard waitResult == .success, let port else {
+            cleanup()
             proc.terminate()
             throw NSError(domain: "TargetProcessLauncher", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Timed out waiting for JDWP listening port. Output:\n\(captured)"
             ])
         }
 
-        return RunningTarget(process: proc, port: port)
+        return RunningTarget(process: proc, port: port, cleanup: cleanup)
     }
 
     static func compileC(
         compiler: String,
         sourcePath: String,
-        outputPath: String
+        outputPath: String,
+        extraFlags: [String] = []
     ) throws {
         let res = try ToolchainProbe.runSync(
             executable: compiler,
-            arguments: ["-g", "-O0", "-Wall", "-Wextra", sourcePath, "-o", outputPath],
+            arguments: ["-g", "-O0", "-Wall", "-Wextra"] + extraFlags + [sourcePath, "-o", outputPath],
             timeoutSeconds: 30.0
         )
         guard res.exitCode == 0 else {
@@ -197,7 +193,7 @@ enum TargetProcessLauncher {
             if d.isEmpty { h.readabilityHandler = nil; return }
             handleChunk(d)
         }
-        proc.stdoutReadCleanup = {
+        let cleanup: () -> Void = {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
         }
@@ -210,11 +206,12 @@ enum TargetProcessLauncher {
         lock.unlock()
 
         guard res == .success, let port else {
+            cleanup()
             proc.terminate()
             throw NSError(domain: "TargetProcessLauncher", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Timed out waiting for gdbserver port. Output:\n\(captured)"
             ])
         }
-        return RunningTarget(process: proc, port: port)
+        return RunningTarget(process: proc, port: port, cleanup: cleanup)
     }
 }

@@ -33,6 +33,7 @@ public actor GDBMI3Backend: DebuggerBackend {
     private var isConnected = false
     private var isConnecting = false
     private var isRemoteSession = false
+    private var hasStartedLocalProcess = false
     private var hasExited = false
 
     public static var descriptor: BackendDescriptor {
@@ -87,15 +88,16 @@ public actor GDBMI3Backend: DebuggerBackend {
             checks.append(ConnectionTestCheck(label: "GDB Binary", passed: true, detail: bin))
         }
 
-        if !config.symbolFilePath.isEmpty {
-            let exists = fm.fileExists(atPath: config.symbolFilePath)
+        let probeBinary = !config.symbolFilePath.isEmpty ? config.symbolFilePath : (config.transport == .localProcess ? config.executablePath : "")
+        if !probeBinary.isEmpty {
+            let exists = fm.fileExists(atPath: probeBinary)
             checks.append(ConnectionTestCheck(
-                label: "Symbol File",
+                label: config.transport == .localProcess ? "Executable" : "Symbol File",
                 passed: exists,
-                detail: exists ? config.symbolFilePath : "File not found: \(config.symbolFilePath)"
+                detail: exists ? probeBinary : "File not found: \(probeBinary)"
             ))
             if !exists {
-                return ConnectionTestResult(success: false, summary: "Symbol file does not exist", checks: checks)
+                return ConnectionTestResult(success: false, summary: "Target binary does not exist", checks: checks)
             }
         }
 
@@ -193,6 +195,7 @@ public actor GDBMI3Backend: DebuggerBackend {
 
         isConnecting = true
         hasExited = false
+        hasStartedLocalProcess = false
         defer { isConnecting = false }
 
         try await transport.start(
@@ -219,19 +222,34 @@ public actor GDBMI3Backend: DebuggerBackend {
             _ = try? await runMI("-gdb-set disassembly-flavor \(config.disassemblySyntax.rawValue)")
         }
 
-        if !config.symbolFilePath.isEmpty {
-            try await loadSymbols(path: config.symbolFilePath, textOffset: config.symbolTextOffset)
+        let targetBinary = !config.symbolFilePath.isEmpty ? config.symbolFilePath : config.executablePath
+        if !targetBinary.isEmpty {
+            try await loadSymbols(path: targetBinary, textOffset: config.symbolTextOffset)
         }
 
         switch config.transport {
         case .remoteTCP:
             let mode = config.useExtendedRemote ? "extended-remote" : "remote"
             _ = try await runMI("-target-select \(mode) \(config.host):\(config.port)")
-        case .sshRemote, .localProcess, .mockFixture:
-            if !config.host.isEmpty && config.port > 0 && config.transport == .sshRemote {
+        case .sshRemote:
+            if !config.host.isEmpty && config.port > 0 {
                 let mode = config.useExtendedRemote ? "extended-remote" : "remote"
                 _ = try? await runMI("-target-select \(mode) \(config.host):\(config.port)")
             }
+        case .localProcess:
+            if !config.workingDirectory.isEmpty {
+                _ = try? await runMI("-environment-cd \"\(escapeMI(config.workingDirectory))\"")
+            }
+            if !config.executableArgs.isEmpty {
+                _ = try? await runMI("-exec-arguments \(config.executableArgs)")
+            }
+            if config.stopOnEntry {
+                _ = try? await runMI("-break-insert -t main")
+                _ = try await runMI("-exec-run")
+                hasStartedLocalProcess = true
+            }
+        case .mockFixture:
+            break
         }
 
         try await refreshRegisterNames()
@@ -239,7 +257,9 @@ public actor GDBMI3Backend: DebuggerBackend {
         let frames = (try? await fetchStackFrames(threadID: nil, range: 0..<1)) ?? []
         let initialPC = frames.first?.address
         let title: String
-        if !config.symbolFilePath.isEmpty {
+        if config.transport == .localProcess && !targetBinary.isEmpty {
+            title = (targetBinary as NSString).lastPathComponent + " (local)"
+        } else if !config.symbolFilePath.isEmpty {
             title = (config.symbolFilePath as NSString).lastPathComponent + " (\(config.host):\(config.port))"
         } else {
             title = "Remote \(config.host):\(config.port)"
@@ -261,7 +281,7 @@ public actor GDBMI3Backend: DebuggerBackend {
             if killTarget {
                 _ = try? await runMI("-interpreter-exec console \"kill\"", timeoutSeconds: 1.5)
             } else if isRemoteSession {
-                // Use -target-disconnect so remote targets (QEMU) remain paused instead of resuming
+                // Use -target-disconnect so remote targets stay paused instead of resuming
                 if (try? await runMI("-target-disconnect", timeoutSeconds: 1.5)) == nil {
                     _ = try? await runMI("-target-detach", timeoutSeconds: 1.5)
                 }
@@ -274,6 +294,7 @@ public actor GDBMI3Backend: DebuggerBackend {
         await transport.stop()
         isConnected = false
         isRemoteSession = false
+        hasStartedLocalProcess = false
         hasExited = false
         registerNames.removeAll()
         activeWatches.removeAll()
@@ -305,7 +326,12 @@ public actor GDBMI3Backend: DebuggerBackend {
     // MARK: - Execution Control
 
     public func continueExecution() async throws {
-        _ = try await runMI("-exec-continue")
+        if !isRemoteSession && !hasStartedLocalProcess {
+            hasStartedLocalProcess = true
+            _ = try await runMI("-exec-run")
+        } else {
+            _ = try await runMI("-exec-continue")
+        }
     }
 
     public func interrupt() async throws {

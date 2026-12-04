@@ -295,4 +295,168 @@ final class JDWPIntegrationTests: XCTestCase {
             throw error
         }
     }
+
+    func testJDWPMultiThreadSelectAndConditionalBreakpoint() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-mt-cond")
+        let sourcePath = try ToolchainProbe.fixturePath("java_mt/MultiThreadApp.java")
+        try TargetProcessLauncher.compileJava(javac: javaTools.javac, sourcePath: sourcePath, outputDirectory: workspace.path)
+        let condLine = try ToolchainProbe.findMarkerLine("BP_COND_LOOP", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: workspace.path,
+            mainClass: "MultiThreadApp"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let collector = EventCollector(backend: backend)
+
+        do {
+            try await BackendContractSuite.runWithFailureLog(collector: collector, name: "jdwp-mt-cond") {
+                _ = try await backend.connect(config: TargetConnectionConfig(
+                    backendID: "jdwp",
+                    transport: .remoteTCP,
+                    host: "127.0.0.1",
+                    port: target.port,
+                    architecture: .jvm
+                ))
+                await collector.clearPendingStops()
+
+                // Set conditional breakpoint inside workerStep loop (`iter == 4`)
+                let condBP = try await backend.addBreakpoint(BreakpointSpec(location: "MultiThreadApp.java:\(condLine)"))
+                try await backend.setBreakpointCondition(id: condBP.id, condition: "iter == 4")
+
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+
+                // Verify worker thread is active and condition filtered iterations 0..3
+                let threads = try await backend.fetchThreads()
+                let mainThread = try XCTUnwrap(threads.first(where: { $0.name == "main" }), "Missing main thread in \(threads.map(\.name))")
+                let workerThread = try XCTUnwrap(threads.first(where: { $0.name == "worker-alpha" }), "Missing worker-alpha in \(threads.map(\.name))")
+
+                let workerFrames = try await backend.fetchStackFrames(threadID: workerThread.id, range: 0..<8)
+                XCTAssertTrue(workerFrames.first?.functionName.contains("workerStep") == true)
+
+                let workerLocals = try await backend.fetchLocals(threadID: workerThread.id, frameIndex: 0)
+                XCTAssertEqual(workerLocals.first(where: { $0.name == "iter" })?.value, "4")
+
+                // Switch to `main` thread (which is blocked in Thread.join) and inspect its stack
+                try await backend.selectThread(id: mainThread.id)
+                let mainFrames = try await backend.fetchStackFrames(threadID: mainThread.id, range: 0..<12)
+                XCTAssertTrue(mainFrames.contains(where: { $0.functionName.contains("MultiThreadApp.main") }))
+
+                try await backend.removeBreakpoint(id: condBP.id)
+                await collector.clearPendingStops()
+                try await backend.continueExecution()
+                _ = try await collector.awaitExited(timeoutSeconds: 12.0)
+
+                try await backend.disconnect(killTarget: false)
+                await collector.stop()
+            }
+        } catch {
+            await collector.stop()
+            try? await backend.disconnect(killTarget: true)
+            throw error
+        }
+    }
+
+    func testJDWPStepOutRunToAddressAndInterrupt() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-stepout")
+        let sourcePath = try ToolchainProbe.fixturePath("java_mt/MultiThreadApp.java")
+        try TargetProcessLauncher.compileJava(javac: javaTools.javac, sourcePath: sourcePath, outputDirectory: workspace.path)
+        let innerLine = try ToolchainProbe.findMarkerLine("BP_INNER_CALC", inFile: sourcePath)
+        let outerStoreLine = try ToolchainProbe.findMarkerLine("BP_OUTER_STORE", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: workspace.path,
+            mainClass: "MultiThreadApp"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let collector = EventCollector(backend: backend)
+
+        do {
+            try await BackendContractSuite.runWithFailureLog(collector: collector, name: "jdwp-stepout") {
+                _ = try await backend.connect(config: TargetConnectionConfig(
+                    backendID: "jdwp",
+                    transport: .remoteTCP,
+                    host: "127.0.0.1",
+                    port: target.port,
+                    architecture: .jvm
+                ))
+                await collector.clearPendingStops()
+
+                // 1. Hit innerCalc, then stepOut back into outerCalc
+                let innerBP = try await backend.addBreakpoint(BreakpointSpec(location: "MultiThreadApp.java:\(innerLine)"))
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+                let innerFrames = try await backend.fetchStackFrames(threadID: nil, range: 0..<8)
+                XCTAssertEqual(innerFrames.first?.functionName, "MultiThreadApp.innerCalc")
+
+                await collector.clearPendingStops()
+                try await backend.stepOut()
+                _ = try await collector.awaitStopped(timeoutSeconds: 12.0)
+                let outerFrames = try await backend.fetchStackFrames(threadID: nil, range: 0..<8)
+                XCTAssertEqual(outerFrames.first?.functionName, "MultiThreadApp.outerCalc")
+
+                // 2. Disassemble outerCalc and runToAddress on the BP_OUTER_STORE line bytecode
+                let outerPC = try XCTUnwrap(outerFrames.first?.address)
+                let disasm = try await backend.disassemble(
+                    range: .aroundAddress(outerPC, bytesBefore: 0, bytesAfter: 64),
+                    mode: .assemblyOnly
+                )
+                let storeAddr = try XCTUnwrap(
+                    disasm.compactMap { item -> Address? in
+                        if case .instruction(let ins) = item.kind,
+                           ins.sourceLine == outerStoreLine,
+                           ins.address.rawValue > outerPC.rawValue {
+                            return ins.address
+                        }
+                        return nil
+                    }.first,
+                    "Missing bytecode instruction for BP_OUTER_STORE line \(outerStoreLine)"
+                )
+
+                await collector.clearPendingStops()
+                try await backend.runToAddress(storeAddr)
+                let runToStop = try await collector.awaitStopped(timeoutSeconds: 12.0)
+                XCTAssertEqual(runToStop.address, storeAddr)
+
+                // 3. Remove breakpoints, continue into spin window, interrupt() while running, then finish cleanly
+                try await backend.removeBreakpoint(id: innerBP.id)
+                await collector.clearPendingStops()
+                try await backend.continueExecution()
+                try await Task.sleep(nanoseconds: 250_000_000)
+
+                try await backend.interrupt()
+                let pauseStop = try await collector.awaitStopped(reason: .paused, timeoutSeconds: 10.0)
+                XCTAssertEqual(pauseStop.reason, .paused)
+
+                let pausedThreads = try await backend.fetchThreads()
+                XCTAssertFalse(pausedThreads.isEmpty)
+
+                await collector.clearPendingStops()
+                try await backend.continueExecution()
+                _ = try await collector.awaitExited(timeoutSeconds: 12.0)
+
+                try await backend.disconnect(killTarget: false)
+                await collector.stop()
+            }
+        } catch {
+            await collector.stop()
+            try? await backend.disconnect(killTarget: true)
+            throw error
+        }
+    }
 }

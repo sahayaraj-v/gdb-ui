@@ -349,7 +349,7 @@ public actor JDWPTransport {
             let lock = NSLock()
             var resumed = false
 
-            func finish(_ result: Result<Void, Error>) {
+            let finish: @Sendable (Result<Void, Error>) -> Void = { result in
                 lock.lock()
                 defer { lock.unlock() }
                 guard !resumed else { return }

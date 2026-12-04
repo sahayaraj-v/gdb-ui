@@ -1,5 +1,5 @@
 import Foundation
-import XCTest
+@preconcurrency import XCTest
 import DebuggerCore
 
 struct ContractExpectation {
