@@ -394,10 +394,38 @@ public final class DebugStore {
         }
     }
 
+    private static func perBackendConfigKey(_ backendID: String) -> String {
+        "dev.sahayaraj.gdb-ui.config.\(backendID)"
+    }
+
+    public func savedConfig(forBackendID backendID: String) -> TargetConnectionConfig {
+        if let data = UserDefaults.standard.data(forKey: Self.perBackendConfigKey(backendID)),
+           var decoded = try? JSONDecoder().decode(TargetConnectionConfig.self, from: data) {
+            decoded.backendID = backendID
+            return decoded
+        }
+        var fresh = TargetConnectionConfig()
+        fresh.backendID = backendID
+        switch backendID {
+        case "mock":
+            fresh.transport = .mockFixture
+        case "lldb-dap":
+            fresh.transport = .localProcess
+        case "jdwp":
+            fresh.transport = .remoteTCP
+            fresh.port = 5005
+            fresh.architecture = .jvm
+        default:
+            fresh.transport = .remoteTCP
+        }
+        return fresh
+    }
+
     public func saveConnectionConfig(_ config: TargetConnectionConfig) {
         connectionConfig = config
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: Self.savedConfigKey)
+            UserDefaults.standard.set(data, forKey: Self.perBackendConfigKey(config.backendID))
         }
     }
 
@@ -481,6 +509,12 @@ public final class DebugStore {
         openSourceTabs = []
         availableSourceFiles = []
         activeSourceMissingPath = nil
+        consoleLines = []
+        registersStale = true
+        disassemblyStale = true
+        hexStale = true
+        stackStale = true
+        memoryMapStale = true
         hasInitializedHexAddress = false
         seedSourceRoots(from: config)
 
@@ -522,17 +556,18 @@ public final class DebugStore {
         if !config.workingDirectory.isEmpty {
             roots.append(config.workingDirectory)
         }
-        for filePath in [config.executablePath, config.symbolFilePath] where !filePath.isEmpty {
-            var dir = (filePath as NSString).deletingLastPathComponent
-            for _ in 0..<4 where !dir.isEmpty && dir != "/" {
-                if !roots.contains(dir) { roots.append(dir) }
-                let parent = (dir as NSString).deletingLastPathComponent
-                if parent == dir { break }
-                dir = parent
+        // Only derive source search roots from native binary/ELF paths for native backends.
+        // Never carry over sourceSearchRoots from prior sessions (e.g. Rust/LLDB into Java/JDWP).
+        if config.backendID == "lldb-dap" || config.backendID == "gdb-mi3" {
+            for filePath in [config.executablePath, config.symbolFilePath] where !filePath.isEmpty {
+                var dir = (filePath as NSString).deletingLastPathComponent
+                for _ in 0..<4 where !dir.isEmpty && dir != "/" {
+                    if !roots.contains(dir) { roots.append(dir) }
+                    let parent = (dir as NSString).deletingLastPathComponent
+                    if parent == dir { break }
+                    dir = parent
+                }
             }
-        }
-        for existing in sourceSearchRoots where !roots.contains(existing) {
-            roots.append(existing)
         }
         sourceSearchRoots = roots
     }
@@ -553,6 +588,7 @@ public final class DebugStore {
         backend = nil
         sessionInfo = nil
         capabilities = []
+        sourceSearchRoots = []
         status = .disconnected
     }
 
@@ -1374,8 +1410,11 @@ public final class DebugStore {
 
         // Scan local sourceSearchRoots on a background thread so disk I/O never stalls the UI
         let roots = Array(sourceSearchRoots.prefix(3))
+        let isJVM = (architecture == .jvm)
         let localFiles = await Task.detached(priority: .utility) { () -> [String] in
-            let allowedExts: Set<String> = ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "s", "S", "asm", "rs", "swift", "go"]
+            let allowedExts: Set<String> = isJVM
+                ? ["java", "kt", "kts", "scala", "groovy"]
+                : ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "s", "S", "asm", "rs", "swift", "go", "zig"]
             let fm = FileManager.default
             var found: [String] = []
             for root in roots where fm.fileExists(atPath: root) {
@@ -1387,11 +1426,11 @@ public final class DebugStore {
                     var count = 0
                     while let url = enumerator.nextObject() as? URL {
                         let name = url.lastPathComponent
-                        if name == "build" || name == ".build" || name == "DerivedData" || name == "node_modules" || name == "target" {
+                        if name == "build" || name == ".build" || name == "DerivedData" || name == "node_modules" || name == "target" || name == "out" || name == "bin" {
                             enumerator.skipDescendants()
                             continue
                         }
-                        if allowedExts.contains(url.pathExtension) {
+                        if allowedExts.contains(url.pathExtension.lowercased()) {
                             found.append(url.path)
                             count += 1
                             if count >= 400 { break }

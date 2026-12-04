@@ -165,10 +165,15 @@ public actor JDWPBackend: DebuggerBackend {
         deathWriter.writeInt32(0) // 0 modifiers
         _ = try? await transport.sendCommand(set: 15, command: 1, payload: deathWriter.data)
 
-        // 4. Suspend VM so initial state is inspectable (no-op if started with suspend=y)
-        _ = try? await transport.sendCommand(set: 1, command: 8)
+        // 4. Only suspend VM if it is not already suspended (JDWP suspend counts are reference-counted;
+        //    calling VirtualMachine.Suspend on a `suspend=y` JVM would bump the count to 2 and block Continue).
+        let initialThreads = (try? await fetchThreads()) ?? []
+        let alreadySuspended = initialThreads.contains(where: { $0.state == "suspended" })
+        if !alreadySuspended {
+            _ = try? await transport.sendCommand(set: 1, command: 8)
+        }
 
-        let threads = (try? await fetchThreads()) ?? []
+        let threads = alreadySuspended ? initialThreads : ((try? await fetchThreads()) ?? initialThreads)
         if let preferred = threads.first(where: { $0.name == "main" }) ?? threads.first,
            let tid = UInt64(preferred.id) {
             currentThreadID = tid
@@ -473,12 +478,21 @@ public actor JDWPBackend: DebuggerBackend {
                 continue
             }
             let methods = await fetchMethods(classID: cand.classID)
+            var nearestFallback: (typeTag: UInt8, classID: UInt64, methodID: UInt64, codeIndex: UInt64, line: Int)?
             for m in methods {
                 if let table = await fetchLineTable(classID: cand.classID, methodID: m.id) {
                     if let hit = table.first(where: { $0.line == line }) {
                         return (cand.typeTag, cand.classID, m.id, hit.codeIndex)
                     }
+                    if let next = table.first(where: { $0.line > line && $0.line <= line + 3 }) {
+                        if nearestFallback == nil || next.line < nearestFallback!.line {
+                            nearestFallback = (cand.typeTag, cand.classID, m.id, next.codeIndex, next.line)
+                        }
+                    }
                 }
+            }
+            if let fb = nearestFallback {
+                return (fb.typeTag, fb.classID, fb.methodID, fb.codeIndex)
             }
         }
         return nil
@@ -667,12 +681,12 @@ public actor JDWPBackend: DebuggerBackend {
             let classID = try reader.readID(size: idSizes.referenceTypeIDSize)
             let sig = try reader.readString()
             _ = try reader.readInt32()
-            // Skip JDK/system classes so the source browser focuses on user application code
-            if sig.hasPrefix("Ljava/") || sig.hasPrefix("Ljavax/") || sig.hasPrefix("Lsun/") || sig.hasPrefix("Ljdk/") || sig.hasPrefix("[") {
+            // Skip JDK/system classes & inner/synthetic classes so the source browser focuses on user code
+            if Self.isSystemClassSignature(sig) || sig.contains("$") {
                 continue
             }
             sampled += 1
-            if sampled > 120 { break }
+            if sampled > 400 { break }
             if let srcName = await fetchSourceFileName(classID: classID) {
                 let pkg = Self.packagePath(fromSignature: sig)
                 let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
@@ -684,9 +698,28 @@ public actor JDWPBackend: DebuggerBackend {
         return files.sorted()
     }
 
+    private static func isSystemClassSignature(_ sig: String) -> Bool {
+        sig.hasPrefix("[")
+            || sig.hasPrefix("Ljava/")
+            || sig.hasPrefix("Ljavax/")
+            || sig.hasPrefix("Lsun/")
+            || sig.hasPrefix("Ljdk/")
+            || sig.hasPrefix("Lcom/sun/")
+            || sig.hasPrefix("Lorg/omg/")
+            || sig.hasPrefix("Lorg/w3c/")
+            || sig.hasPrefix("Lorg/xml/")
+            || sig.hasPrefix("Lorg/ietf/")
+            || sig.hasPrefix("Lapple/")
+            || sig.hasPrefix("Lcom/apple/")
+    }
+
     // MARK: - Variables, Lazy Expansion & Expressions
 
     public func fetchLocals(threadID: String?, frameIndex: Int) async throws -> [VariableNode] {
+        let requestedTID = threadID.flatMap(UInt64.init) ?? currentThreadID
+        if requestedTID != 0 && (cachedFrames.isEmpty || cachedFrames.first?.threadID != requestedTID) {
+            _ = try? await fetchStackFrames(threadID: String(requestedTID), range: 0..<32)
+        }
         guard frameIndex >= 0, frameIndex < cachedFrames.count else { return [] }
         let frame = cachedFrames[frameIndex]
         var nodes: [VariableNode] = []
@@ -902,9 +935,29 @@ public actor JDWPBackend: DebuggerBackend {
                 if kind == 1 { activeStepRequestID = nil }
 
                 var bpID: String? = nil
+                var matchedCondition: String? = nil
+                var matchedLogMessage: String? = nil
                 if kind == 2, let idx = managedBreakpoints.firstIndex(where: { $0.jdwpRequestID == reqID }) {
                     managedBreakpoints[idx].hitCount += 1
                     bpID = managedBreakpoints[idx].id
+                    matchedCondition = managedBreakpoints[idx].condition
+                    matchedLogMessage = managedBreakpoints[idx].logMessage
+                    eventContinuation.yield(.breakpointsChanged(managedBreakpoints.map(toPublicBreakpoint)))
+                }
+
+                // Refresh frames for condition/logpoint evaluation if needed
+                if let cond = matchedCondition, !cond.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    _ = try? await fetchStackFrames(threadID: String(tid), range: 0..<8)
+                    if !(await evaluateCondition(cond)) {
+                        _ = try? await transport.sendCommand(set: 1, command: 9) // Resume
+                        continue
+                    }
+                }
+
+                if let logMsg = matchedLogMessage, !logMsg.isEmpty {
+                    eventContinuation.yield(.consoleOutput(.target, "[logpoint #\(bpID ?? "?")] \(logMsg)\n"))
+                    _ = try? await transport.sendCommand(set: 1, command: 9) // Resume
+                    continue
                 }
 
                 let sig = await fetchClassSignature(classID: classID) ?? ""
@@ -934,12 +987,18 @@ public actor JDWPBackend: DebuggerBackend {
                 else { break }
                 classSignatureCache[classID] = sig
 
+                var didBindAny = false
+                let preparedSrcFile = await fetchSourceFileName(classID: classID)
                 for idx in managedBreakpoints.indices where managedBreakpoints[idx].classPrepareRequestID == reqID {
                     let bp = managedBreakpoints[idx]
+                    let targetBase = (bp.fileQuery as NSString).lastPathComponent
+                    if let preparedSrcFile, preparedSrcFile != targetBase {
+                        continue
+                    }
                     let methods = await fetchMethods(classID: classID)
                     for m in methods {
                         if let table = await fetchLineTable(classID: classID, methodID: m.id),
-                           let hit = table.first(where: { $0.line == bp.line }) {
+                           let hit = table.first(where: { $0.line == bp.line }) ?? table.first(where: { $0.line > bp.line && $0.line <= bp.line + 3 }) {
                             managedBreakpoints[idx].jdwpRequestID = try? await setLocationBreakpoint(
                                 typeTag: typeTag,
                                 classID: classID,
@@ -948,9 +1007,20 @@ public actor JDWPBackend: DebuggerBackend {
                                 oneShot: false
                             )
                             managedBreakpoints[idx].resolvedAddress = Address(hit.codeIndex)
+                            if let prepID = managedBreakpoints[idx].classPrepareRequestID {
+                                managedBreakpoints[idx].classPrepareRequestID = nil
+                                var clearW = JDWPWriter()
+                                clearW.writeByte(8) // CLASS_PREPARE
+                                clearW.writeInt32(prepID)
+                                _ = try? await transport.sendCommand(set: 15, command: 2, payload: clearW.data)
+                            }
+                            didBindAny = true
                             break
                         }
                     }
+                }
+                if didBindAny {
+                    eventContinuation.yield(.breakpointsChanged(managedBreakpoints.map(toPublicBreakpoint)))
                 }
                 _ = try? await transport.sendCommand(set: 1, command: 9) // Resume after deferred BP bind
 
@@ -1154,31 +1224,86 @@ public actor JDWPBackend: DebuggerBackend {
         return Self.formatJavaClassName(fromSignature: sig)
     }
 
+    private func evaluateCondition(_ condition: String) async -> Bool {
+        let trimmed = condition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let ops = ["==", "!=", ">=", "<=", ">", "<"]
+        for op in ops {
+            if let range = trimmed.range(of: op) {
+                let lhsExpr = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let rhsRaw = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                guard let lhsVal = (try? await evaluateExpression(lhsExpr, frameIndex: 0))?.value else {
+                    return true
+                }
+                if let a = Double(lhsVal), let b = Double(rhsRaw) {
+                    switch op {
+                    case "==": return a == b
+                    case "!=": return a != b
+                    case ">=": return a >= b
+                    case "<=": return a <= b
+                    case ">": return a > b
+                    case "<": return a < b
+                    default: return true
+                    }
+                }
+                switch op {
+                case "==": return lhsVal == rhsRaw
+                case "!=": return lhsVal != rhsRaw
+                default: return true
+                }
+            }
+        }
+        if let val = (try? await evaluateExpression(trimmed, frameIndex: 0))?.value {
+            return val != "false" && val != "0" && val != "null"
+        }
+        return true
+    }
+
     private func expandObject(objectID: UInt64) async throws -> [VariableNode] {
         var rtW = JDWPWriter()
         rtW.writeID(objectID, size: idSizes.objectIDSize)
         let rtRep = try await sendChecked(set: 9, command: 1, payload: rtW.data)
         var rtR = JDWPReader(rtRep.payload)
         _ = try rtR.readByte()
-        let classID = try rtR.readID(size: idSizes.referenceTypeIDSize)
-
-        var fW = JDWPWriter()
-        fW.writeID(classID, size: idSizes.referenceTypeIDSize)
-        let fRep = try await sendChecked(set: 2, command: 4, payload: fW.data) // ReferenceType.Fields
-        var fR = JDWPReader(fRep.payload)
-        let fieldCount = Int(try fR.readInt32())
+        let rootClassID = try rtR.readID(size: idSizes.referenceTypeIDSize)
 
         struct FieldInfo { let id: UInt64; let name: String; let sig: String }
         var instanceFields: [FieldInfo] = []
-        for _ in 0..<fieldCount {
-            let fid = try fR.readID(size: idSizes.fieldIDSize)
-            let name = try fR.readString()
-            let sig = try fR.readString()
-            let modBits = try fR.readInt32()
-            if (modBits & 0x0008) == 0 { // non-static
-                instanceFields.append(FieldInfo(id: fid, name: name, sig: sig))
+        var seenFieldNames = Set<String>()
+
+        // Walk superclass chain up to java.lang.Object so inherited fields are visible
+        var currentClassID: UInt64 = rootClassID
+        for _ in 0..<16 where currentClassID != 0 {
+            if let sig = await fetchClassSignature(classID: currentClassID), sig == "Ljava/lang/Object;" {
+                break
+            }
+            var fW = JDWPWriter()
+            fW.writeID(currentClassID, size: idSizes.referenceTypeIDSize)
+            if let fRep = try? await sendChecked(set: 2, command: 4, payload: fW.data) { // ReferenceType.Fields
+                var fR = JDWPReader(fRep.payload)
+                let fieldCount = Int((try? fR.readInt32()) ?? 0)
+                for _ in 0..<fieldCount {
+                    guard let fid = try? fR.readID(size: idSizes.fieldIDSize),
+                          let name = try? fR.readString(),
+                          let sig = try? fR.readString(),
+                          let modBits = try? fR.readInt32()
+                    else { break }
+                    if (modBits & 0x0008) == 0 && seenFieldNames.insert(name).inserted {
+                        instanceFields.append(FieldInfo(id: fid, name: name, sig: sig))
+                    }
+                }
+            }
+            // ClassType.Superclass (CmdSet 3, Cmd 1)
+            var supW = JDWPWriter()
+            supW.writeID(currentClassID, size: idSizes.referenceTypeIDSize)
+            if let supRep = try? await sendChecked(set: 3, command: 1, payload: supW.data) {
+                var supR = JDWPReader(supRep.payload)
+                currentClassID = (try? supR.readID(size: idSizes.referenceTypeIDSize)) ?? 0
+            } else {
+                break
             }
         }
+
         guard !instanceFields.isEmpty else { return [] }
 
         var gvW = JDWPWriter()
@@ -1233,7 +1358,10 @@ public actor JDWPBackend: DebuggerBackend {
     private func readUntaggedPrimitive(tag: UInt8, from r: inout JDWPReader, name: String) async throws -> VariableNode {
         switch tag {
         case UInt8(ascii: "B"): return VariableNode(id: "elem_\(name)", name: name, typeName: "byte", value: "\(Int8(bitPattern: try r.readByte()))")
-        case UInt8(ascii: "C"): return VariableNode(id: "elem_\(name)", name: name, typeName: "char", value: "\(try r.readUInt16())")
+        case UInt8(ascii: "C"):
+            let v = try r.readUInt16()
+            let ch = UnicodeScalar(v).map { "'\($0)'" } ?? "\(v)"
+            return VariableNode(id: "elem_\(name)", name: name, typeName: "char", value: ch)
         case UInt8(ascii: "D"): return VariableNode(id: "elem_\(name)", name: name, typeName: "double", value: "\(Double(bitPattern: try r.readUInt64()))")
         case UInt8(ascii: "F"): return VariableNode(id: "elem_\(name)", name: name, typeName: "float", value: "\(Float(bitPattern: try r.readUInt32()))")
         case UInt8(ascii: "I"): return VariableNode(id: "elem_\(name)", name: name, typeName: "int", value: "\(try r.readInt32())")

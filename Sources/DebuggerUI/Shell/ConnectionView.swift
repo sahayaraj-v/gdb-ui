@@ -193,17 +193,9 @@ public struct BackendConnectionForm: View {
                     ForEach(store.registry.allDescriptors()) { desc in
                         let isSelected = config.backendID == desc.id
                         Button {
-                            config.backendID = desc.id
-                            if desc.id == "mock" {
-                                config.transport = .mockFixture
-                            } else if desc.id == "lldb-dap" {
-                                config.transport = .localProcess
-                            } else if desc.id == "jdwp" {
-                                config.transport = .remoteTCP
-                                if config.port == 1234 { config.port = 5005 }
-                                config.architecture = .jvm
-                            } else if config.transport == .mockFixture || config.transport == .localProcess {
-                                config.transport = .remoteTCP
+                            if config.backendID != desc.id {
+                                store.saveConnectionConfig(config)
+                                config = store.savedConfig(forBackendID: desc.id)
                             }
                             store.lastTestResult = nil
                         } label: {
