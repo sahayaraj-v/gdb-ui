@@ -166,15 +166,18 @@ final class JDWPIntegrationTests: XCTestCase {
                 XCTAssertFalse(elem0.value.isEmpty)
 
                 // 3. Test console `ni` and `si` bytecode stepping commands.
-                await collector.clearPendingStops()
-                let niOut = try await backend.executeConsoleCommand("ni")
-                XCTAssertTrue(niOut.contains("Bytecode"), "Unexpected ni output: \(niOut)")
-                _ = try await collector.awaitStopped(timeoutSeconds: 10.0)
+                let preStepFrames = try await backend.fetchStackFrames(threadID: nil, range: 0..<4)
+                let preStepPC = try XCTUnwrap(preStepFrames.first?.address)
 
                 await collector.clearPendingStops()
-                let siOut = try await backend.executeConsoleCommand("si")
-                XCTAssertTrue(siOut.contains("Bytecode"), "Unexpected si output: \(siOut)")
-                _ = try await collector.awaitStopped(timeoutSeconds: 10.0)
+                _ = try await backend.executeConsoleCommand("ni")
+                let niStop = try await collector.awaitStopped(reason: .endSteppingRange, timeoutSeconds: 10.0)
+                XCTAssertNotNil(niStop.address)
+
+                await collector.clearPendingStops()
+                _ = try await backend.executeConsoleCommand("si")
+                let siStop = try await collector.awaitStopped(reason: .endSteppingRange, timeoutSeconds: 10.0)
+                XCTAssertNotEqual(siStop.address, preStepPC)
 
                 // 4. Test *0x... bytecode address breakpoint from disassembly items.
                 let frames = try await backend.fetchStackFrames(threadID: nil, range: 0..<4)

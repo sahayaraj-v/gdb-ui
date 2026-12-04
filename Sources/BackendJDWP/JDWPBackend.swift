@@ -245,6 +245,8 @@ public actor JDWPBackend: DebuggerBackend {
 
     public func continueExecution() async throws {
         await clearActiveStepIfNeeded()
+        cachedFrames.removeAll()
+        selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
             eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
@@ -296,6 +298,8 @@ public actor JDWPBackend: DebuggerBackend {
             codeIndex: address.rawValue,
             oneShot: true
         )
+        cachedFrames.removeAll()
+        selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
             eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
@@ -349,6 +353,8 @@ public actor JDWPBackend: DebuggerBackend {
         var reader = JDWPReader(reply.payload)
         activeStepRequestID = try reader.readInt32()
 
+        cachedFrames.removeAll()
+        selectedFrameIndex = 0
         _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
         if !hasExited {
             eventContinuation.yield(.running(threadID: String(currentThreadID)))
@@ -658,6 +664,9 @@ public actor JDWPBackend: DebuggerBackend {
 
     public func selectThread(id: String) async throws {
         if let tid = UInt64(id) {
+            if tid != currentThreadID {
+                cachedFrames.removeAll()
+            }
             currentThreadID = tid
             selectedFrameIndex = 0
         }
@@ -1272,6 +1281,8 @@ public actor JDWPBackend: DebuggerBackend {
                 else { return }
 
                 currentThreadID = tid
+                cachedFrames.removeAll()
+                selectedFrameIndex = 0
                 if kind == 1 { activeStepRequestID = nil }
                 if kind == 2, activeRunToRequestID == reqID {
                     activeRunToRequestID = nil

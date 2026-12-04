@@ -45,6 +45,7 @@ final class MockContractIntegrationTests: XCTestCase {
             fixtureID: "aarch64-kernel-boot"
         )
         _ = try await backend.connect(config: config)
+        _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 5.0)
         await collector.clearPendingStops()
 
         // Memory write + readback round-trip

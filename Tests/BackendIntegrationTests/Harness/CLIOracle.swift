@@ -175,11 +175,18 @@ enum CLIOracle {
         var locals: [String: String] = [:]
 
         for rawLine in output.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            // Example jdb `where` line: "[1] QuickSort.partition (QuickSort.java:53)"
-            if line.hasPrefix("["),
-               let closeBracket = line.firstIndex(of: "]") {
-                let after = line[line.index(after: closeBracket)...].trimmingCharacters(in: .whitespaces)
+            // Strip any leading jdb prompt(s) such as "> " or "main[1] " on the same line.
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            while line.hasPrefix("> ") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if let promptRange = line.range(of: #"^[A-Za-z0-9_.-]+\[\d+\]\s+"#, options: .regularExpression) {
+                line = String(line[promptRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+
+            // Example jdb `where` line: "[1] QuickSort.partition (QuickSort.java:30)"
+            if let frameRange = line.range(of: #"\[\d+\]\s+"#, options: .regularExpression) {
+                let after = line[frameRange.upperBound...].trimmingCharacters(in: .whitespaces)
                 if let fn = after.split(separator: " ").first {
                     frames.append(String(fn))
                 }
