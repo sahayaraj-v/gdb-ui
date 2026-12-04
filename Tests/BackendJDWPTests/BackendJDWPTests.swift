@@ -143,4 +143,37 @@ final class BackendJDWPTests: XCTestCase {
         XCTAssertTrue(evtJSON.contains("\"type\":\"event\""))
         XCTAssertTrue(evtJSON.contains("BREAKPOINT"))
     }
+
+    func testAllClassesPayloadParsingAndLargeListSourceInference() throws {
+        var signatures: [String] = [
+            "Ljava/lang/Object;",
+            "[Ljava/lang/String;",
+            "Ljdk/internal/misc/Unsafe;"
+        ]
+        for i in 0..<500 {
+            signatures.append("Lcom/vendor/Lib\(i);")
+        }
+        signatures.append("Lcom/app/MainApp$Inner;")
+        signatures.append("LQuickSort;")
+        signatures.append("Lcom/app/OrderController;")
+
+        var w = JDWPWriter()
+        w.writeInt32(Int32(signatures.count))
+        for (idx, sig) in signatures.enumerated() {
+            w.writeByte(1) // CLASS
+            w.writeID(UInt64(idx + 1), size: 8)
+            w.writeString(sig)
+            w.writeInt32(7) // VERIFIED | PREPARED | INITIALIZED
+        }
+
+        let entries = try JDWPBackend.parseAllClassesPayload(w.data, referenceTypeIDSize: 8)
+        XCTAssertEqual(entries.count, signatures.count)
+
+        let inferred = entries.compactMap { JDWPBackend.inferredSourcePath(fromSignature: $0.signature) }
+        XCTAssertFalse(inferred.contains("java/lang/Object.java"))
+        XCTAssertFalse(inferred.contains("com/app/MainApp$Inner.java"))
+        XCTAssertTrue(inferred.contains("QuickSort.java"))
+        XCTAssertTrue(inferred.contains("com/app/OrderController.java"))
+        XCTAssertTrue(inferred.contains("com/vendor/Lib499.java"))
+    }
 }

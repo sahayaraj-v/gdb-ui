@@ -459,4 +459,62 @@ final class JDWPIntegrationTests: XCTestCase {
             throw error
         }
     }
+
+    func testJDWPAllClassesPopulatesSourceFiles() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-allclasses")
+        let sourcePath = try ToolchainProbe.fixturePath("java_sort/QuickSort.java")
+        try TargetProcessLauncher.compileJava(javac: javaTools.javac, sourcePath: sourcePath, outputDirectory: workspace.path)
+        let partitionLine = try ToolchainProbe.findMarkerLine("BP_PARTITION", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: workspace.path,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let backend = JDWPBackend()
+        let collector = EventCollector(backend: backend)
+
+        do {
+            try await BackendContractSuite.runWithFailureLog(collector: collector, name: "jdwp-allclasses") {
+                _ = try await backend.connect(config: TargetConnectionConfig(
+                    backendID: "jdwp",
+                    transport: .remoteTCP,
+                    host: "127.0.0.1",
+                    port: target.port,
+                    architecture: .jvm
+                ))
+                await collector.clearPendingStops()
+
+                // At VM_START, QuickSort is not yet loaded; after breakpoint hit, AllClasses must populate QuickSort.java
+                _ = try await backend.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(partitionLine)"))
+                try await backend.continueExecution()
+                _ = try await collector.awaitStopped(reason: .breakpointHit, timeoutSeconds: 12.0)
+
+                let files = try await backend.fetchSourceFiles()
+                XCTAssertTrue(
+                    files.contains("QuickSort.java"),
+                    "Expected VirtualMachine.AllClasses -> fetchSourceFiles() to contain QuickSort.java, got: \(files)"
+                )
+
+                let classesConsole = try await backend.executeConsoleCommand("classes QuickSort")
+                XCTAssertTrue(
+                    classesConsole.contains("QuickSort.java"),
+                    "Expected `classes QuickSort` console command to list QuickSort.java, got: \(classesConsole)"
+                )
+
+                try await backend.disconnect(killTarget: true)
+                await collector.stop()
+            }
+        } catch {
+            await collector.stop()
+            try? await backend.disconnect(killTarget: true)
+            throw error
+        }
+    }
 }

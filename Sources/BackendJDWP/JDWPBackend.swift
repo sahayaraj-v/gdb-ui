@@ -958,32 +958,129 @@ public actor JDWPBackend: DebuggerBackend {
         return nil
     }
 
+    public struct LoadedClassEntry: Sendable, Equatable {
+        public let refTypeTag: UInt8
+        public let classID: UInt64
+        public let signature: String
+        public let status: Int32
+
+        public init(refTypeTag: UInt8, classID: UInt64, signature: String, status: Int32) {
+            self.refTypeTag = refTypeTag
+            self.classID = classID
+            self.signature = signature
+            self.status = status
+        }
+    }
+
+    public static func parseAllClassesPayload(
+        _ data: Data,
+        referenceTypeIDSize: Int = 8
+    ) throws -> [LoadedClassEntry] {
+        var reader = JDWPReader(data)
+        let count = Int(try reader.readInt32())
+        guard count >= 0 else { return [] }
+        var entries: [LoadedClassEntry] = []
+        entries.reserveCapacity(min(count, 4096))
+        for _ in 0..<count {
+            let tag = try reader.readByte()
+            let classID = try reader.readID(size: referenceTypeIDSize)
+            let sig = try reader.readString()
+            let status = try reader.readInt32()
+            entries.append(LoadedClassEntry(refTypeTag: tag, classID: classID, signature: sig, status: status))
+        }
+        return entries
+    }
+
+    public static func inferredSourcePath(fromSignature sig: String) -> String? {
+        guard !isSystemClassSignature(sig), !sig.contains("$") else { return nil }
+        guard sig.hasPrefix("L"), sig.hasSuffix(";") else { return nil }
+        let inner = String(sig.dropFirst().dropLast())
+        guard !inner.isEmpty else { return nil }
+        if let lastSlash = inner.lastIndex(of: "/") {
+            let pkg = String(inner[..<lastSlash])
+            let simple = String(inner[inner.index(after: lastSlash)...])
+            guard !simple.isEmpty else { return nil }
+            return "\(pkg)/\(simple).java"
+        }
+        return "\(inner).java"
+    }
+
+    private static func isLikelyThirdPartySignature(_ sig: String) -> Bool {
+        sig.hasPrefix("Lorg/apache/")
+            || sig.hasPrefix("Lorg/springframework/")
+            || sig.hasPrefix("Lcom/fasterxml/")
+            || sig.hasPrefix("Lcom/google/")
+            || sig.hasPrefix("Lio/netty/")
+            || sig.hasPrefix("Lorg/slf4j/")
+            || sig.hasPrefix("Lch/qos/")
+            || sig.hasPrefix("Lorg/junit/")
+            || sig.hasPrefix("Lkotlin/")
+            || sig.hasPrefix("Lscala/")
+            || sig.hasPrefix("Lgroovy/")
+            || sig.hasPrefix("Lreactor/")
+            || sig.hasPrefix("Lorg/eclipse/")
+            || sig.hasPrefix("Ljakarta/")
+    }
+
     public func fetchSourceFiles() async throws -> [String] {
         let reply = try await sendChecked(set: 1, command: 3) // VirtualMachine.AllClasses
-        var reader = JDWPReader(reply.payload)
-        let count = Int(try reader.readInt32())
+        let entries = try Self.parseAllClassesPayload(reply.payload, referenceTypeIDSize: idSizes.referenceTypeIDSize)
+
         var seen = Set<String>()
         var files: [String] = []
-        var sampled = 0
-        for _ in 0..<count {
-            _ = try reader.readByte()
-            let classID = try reader.readID(size: idSizes.referenceTypeIDSize)
-            let sig = try reader.readString()
-            _ = try reader.readInt32()
-            // Skip JDK/system classes & inner/synthetic classes so the source browser focuses on user code
-            if Self.isSystemClassSignature(sig) || sig.contains("$") {
+        var appLookupCandidates: [LoadedClassEntry] = []
+        var deferredCandidates: [LoadedClassEntry] = []
+
+        for entry in entries {
+            classSignatureCache[entry.classID] = entry.signature
+            if Self.isSystemClassSignature(entry.signature) || entry.signature.contains("$") {
                 continue
             }
-            sampled += 1
-            if sampled > 400 { break }
-            if let srcName = await fetchSourceFileName(classID: classID) {
-                let pkg = Self.packagePath(fromSignature: sig)
-                let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
+            if let cachedName = classSourceFileCache[entry.classID] {
+                let pkg = Self.packagePath(fromSignature: entry.signature)
+                let rel = pkg.isEmpty ? cachedName : "\(pkg)/\(cachedName)"
                 if seen.insert(rel).inserted {
                     files.append(rel)
                 }
+                continue
+            }
+            if Self.isLikelyThirdPartySignature(entry.signature) {
+                deferredCandidates.append(entry)
+            } else {
+                appLookupCandidates.append(entry)
             }
         }
+
+        // Prioritize non-vendor classes (scanning most recently loaded first) for exact
+        // ReferenceType.SourceFile RPCs, then fall back to signature-derived paths so no
+        // loaded class is ever dropped when AllClasses contains > 400 classes.
+        let maxSourceFileRPCs = 200
+        var rpcCount = 0
+        for entry in appLookupCandidates.reversed() {
+            if rpcCount < maxSourceFileRPCs {
+                rpcCount += 1
+                if let srcName = await fetchSourceFileName(classID: entry.classID) {
+                    let pkg = Self.packagePath(fromSignature: entry.signature)
+                    let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
+                    if seen.insert(rel).inserted {
+                        files.append(rel)
+                    }
+                    continue
+                }
+            }
+            if let inferred = Self.inferredSourcePath(fromSignature: entry.signature),
+               seen.insert(inferred).inserted {
+                files.append(inferred)
+            }
+        }
+
+        for entry in deferredCandidates {
+            if let inferred = Self.inferredSourcePath(fromSignature: entry.signature),
+               seen.insert(inferred).inserted {
+                files.append(inferred)
+            }
+        }
+
         return files.sorted()
     }
 

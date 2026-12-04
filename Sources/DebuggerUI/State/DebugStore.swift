@@ -1399,8 +1399,13 @@ public final class DebugStore {
             }
         }
 
-        if let backend, let backendFiles = try? await backend.fetchSourceFiles() {
-            for f in backendFiles { add(f) }
+        if let backend {
+            do {
+                let backendFiles = try await backend.fetchSourceFiles()
+                for f in backendFiles { add(f) }
+            } catch {
+                appendConsole(.log, "Source file list query failed: \(error.localizedDescription)\n")
+            }
         }
         for frame in stackFrames {
             if let loc = frame.location { add(loc.fullPath) }
@@ -1410,6 +1415,13 @@ public final class DebugStore {
         }
         for tab in openSourceTabs {
             add(tab.path)
+        }
+
+        let sortedImmediate = files.sorted {
+            ($0 as NSString).lastPathComponent.localizedCaseInsensitiveCompare(($1 as NSString).lastPathComponent) == .orderedAscending
+        }
+        if !sortedImmediate.isEmpty {
+            availableSourceFiles = sortedImmediate
         }
 
         // Scan local sourceSearchRoots on a background thread so disk I/O never stalls the UI
