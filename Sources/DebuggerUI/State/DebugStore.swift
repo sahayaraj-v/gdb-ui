@@ -254,6 +254,9 @@ public final class DebugStore {
     public var highlightedSourceLine: Int?
     public var openSourceTabs: [OpenSourceTab] = []
     public var availableSourceFiles: [String] = []
+    public var isRefreshingSourceFiles: Bool = false
+    public var sourceFilesError: String?
+    private var sourceFilesRefreshGeneration: UInt64 = 0
     public var includeRelatedDisassembly: Bool = true
     public var selectedDisasmAddress: Address?
     public var highlightedToken: String?
@@ -454,6 +457,7 @@ public final class DebugStore {
         guard !folderPath.isEmpty else { return }
         if !sourceSearchRoots.contains(folderPath) {
             sourceSearchRoots.insert(folderPath, at: 0)
+            Task { await self.refreshAvailableSourceFiles() }
         }
         Task {
             await sourceCache.clear()
@@ -502,6 +506,9 @@ public final class DebugStore {
         pcSourceFile = nil
         openSourceTabs = []
         availableSourceFiles = []
+        isRefreshingSourceFiles = false
+        sourceFilesError = nil
+        sourceFilesRefreshGeneration &+= 1
         activeSourceMissingPath = nil
         consoleLines = []
         registersStale = true
@@ -1105,7 +1112,7 @@ public final class DebugStore {
                 await self.loadSourceFile(location: loc, isActivePC: true)
             }
 
-            if forceFull || self.availableSourceFiles.isEmpty {
+            if forceFull || self.availableSourceFiles.isEmpty || (self.architecture == .jvm && self.availableSourceFiles.count <= self.openSourceTabs.count) {
                 await self.refreshAvailableSourceFiles()
             }
 
@@ -1388,6 +1395,16 @@ public final class DebugStore {
     // MARK: - Source File Browser & Tabs
 
     public func refreshAvailableSourceFiles() async {
+        sourceFilesRefreshGeneration &+= 1
+        let generation = sourceFilesRefreshGeneration
+        isRefreshingSourceFiles = true
+        sourceFilesError = nil
+        defer {
+            if sourceFilesRefreshGeneration == generation {
+                isRefreshingSourceFiles = false
+            }
+        }
+
         var seen = Set<String>()
         var files: [String] = []
 
@@ -1404,7 +1421,13 @@ public final class DebugStore {
                 let backendFiles = try await backend.fetchSourceFiles()
                 for f in backendFiles { add(f) }
             } catch {
-                appendConsole(.log, "Source file list query failed: \(error.localizedDescription)\n")
+                if !(error is CancellationError) {
+                    let message = error.localizedDescription
+                    if sourceFilesRefreshGeneration == generation {
+                        sourceFilesError = message
+                    }
+                    appendConsole(.log, "Source file list query failed: \(message)\n")
+                }
             }
         }
         for frame in stackFrames {
@@ -1420,43 +1443,49 @@ public final class DebugStore {
         let sortedImmediate = files.sorted {
             ($0 as NSString).lastPathComponent.localizedCaseInsensitiveCompare(($1 as NSString).lastPathComponent) == .orderedAscending
         }
-        if !sortedImmediate.isEmpty {
+        if sourceFilesRefreshGeneration == generation {
             availableSourceFiles = sortedImmediate
         }
 
         // Scan local sourceSearchRoots on a background thread so disk I/O never stalls the UI
         let roots = Array(sourceSearchRoots.prefix(3))
         let isJVM = (architecture == .jvm)
-        let localFiles = await Task.detached(priority: .utility) { () -> [String] in
-            let allowedExts: Set<String> = isJVM
-                ? ["java", "kt", "kts", "scala", "groovy"]
-                : ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "s", "S", "asm", "rs", "swift", "go", "zig"]
-            let fm = FileManager.default
-            var found: [String] = []
-            for root in roots where fm.fileExists(atPath: root) {
-                if let enumerator = fm.enumerator(
-                    at: URL(fileURLWithPath: root),
-                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) {
-                    var count = 0
-                    while let url = enumerator.nextObject() as? URL {
-                        let name = url.lastPathComponent
-                        if name == "build" || name == ".build" || name == "DerivedData" || name == "node_modules" || name == "target" || name == "out" || name == "bin" {
-                            enumerator.skipDescendants()
-                            continue
-                        }
-                        if allowedExts.contains(url.pathExtension.lowercased()) {
-                            found.append(url.path)
-                            count += 1
-                            if count >= 400 { break }
+        let localFiles: [String]
+        if roots.isEmpty {
+            localFiles = []
+        } else {
+            localFiles = await Task.detached(priority: .utility) { () -> [String] in
+                let allowedExts: Set<String> = isJVM
+                    ? ["java", "kt", "kts", "scala", "groovy"]
+                    : ["c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "s", "S", "asm", "rs", "swift", "go", "zig"]
+                let fm = FileManager.default
+                var found: [String] = []
+                for root in roots where fm.fileExists(atPath: root) {
+                    if let enumerator = fm.enumerator(
+                        at: URL(fileURLWithPath: root),
+                        includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+                        options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                    ) {
+                        var count = 0
+                        while let url = enumerator.nextObject() as? URL {
+                            let name = url.lastPathComponent
+                            if name == "build" || name == ".build" || name == "DerivedData" || name == "node_modules" || name == "target" || name == "out" || name == "bin" {
+                                enumerator.skipDescendants()
+                                continue
+                            }
+                            if allowedExts.contains(url.pathExtension.lowercased()) {
+                                found.append(url.path)
+                                count += 1
+                                if count >= 400 { break }
+                            }
                         }
                     }
                 }
-            }
-            return found
-        }.value
+                return found
+            }.value
+        }
 
+        guard sourceFilesRefreshGeneration == generation else { return }
         for f in localFiles { add(f) }
 
         availableSourceFiles = files.sorted {

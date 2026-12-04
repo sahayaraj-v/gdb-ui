@@ -1,5 +1,6 @@
 import XCTest
 import DebuggerCore
+@testable import DebuggerUI
 @testable import BackendMock
 
 final class MockContractIntegrationTests: XCTestCase {
@@ -116,5 +117,183 @@ final class MockContractIntegrationTests: XCTestCase {
 
         try await backend.disconnect(killTarget: false)
         await collector.stop()
+    }
+
+    @MainActor
+    func testDebugStoreSourceFileRefreshStatesAndSearchRoot() async throws {
+        let stub = SourceListDelegatingBackend()
+        let registry = BackendRegistry()
+        registry.register(BackendDescriptor(
+            id: "mock-source-stub",
+            displayName: "Mock Source Stub",
+            subtitle: "Test",
+            capabilities: stub.capabilities,
+            factory: { stub }
+        ))
+
+        let store = DebugStore(registry: registry)
+        store.sourceSearchRoots = []
+
+        await store.connect(config: TargetConnectionConfig(
+            backendID: "mock-source-stub",
+            transport: .mockFixture,
+            architecture: .aarch64,
+            fixtureID: "aarch64-kernel-boot"
+        ))
+        XCTAssertTrue(store.status.isConnected)
+
+        let errorDeadline = Date().addingTimeInterval(3.0)
+        while Date() < errorDeadline {
+            if store.sourceFilesError != nil && !store.isRefreshingSourceFiles {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(store.sourceFilesError)
+        XCTAssertTrue(store.sourceFilesError?.contains("Simulated source list failure") == true)
+        XCTAssertFalse(store.isRefreshingSourceFiles)
+
+        await stub.setMode(shouldFail: false, files: ["mock/kernel/main.c", "mock/kernel/mmu.c"])
+        await store.refreshAvailableSourceFiles()
+
+        XCTAssertFalse(store.isRefreshingSourceFiles)
+        XCTAssertNil(store.sourceFilesError)
+        XCTAssertTrue(store.availableSourceFiles.contains("mock/kernel/main.c"))
+        XCTAssertTrue(store.availableSourceFiles.contains("mock/kernel/mmu.c"))
+
+        let workspace = try TemporaryWorkspace(prefix: "store-search-root")
+        let localSource = (workspace.path as NSString).appendingPathComponent("ExtraHelper.c")
+        try "int extra_helper(void) { return 42; }\n".write(
+            toFile: localSource,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        store.addSourceSearchRoot(workspace.path)
+        let localDeadline = Date().addingTimeInterval(3.0)
+        while Date() < localDeadline {
+            if !store.isRefreshingSourceFiles &&
+                store.availableSourceFiles.contains(where: { $0.hasSuffix("ExtraHelper.c") }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(
+            store.availableSourceFiles.contains(where: { $0.hasSuffix("ExtraHelper.c") }),
+            "Expected addSourceSearchRoot to populate ExtraHelper.c, got: \(store.availableSourceFiles)"
+        )
+        XCTAssertFalse(store.isRefreshingSourceFiles)
+
+        await store.disconnect(killTarget: false)
+    }
+}
+
+private actor SourceListDelegatingBackend: DebuggerBackend {
+    private let inner = MockBackend()
+    private var shouldFail: Bool = true
+    private var stubFiles: [String] = []
+
+    nonisolated var id: String { "mock-source-stub" }
+    nonisolated var displayName: String { inner.displayName }
+    nonisolated var capabilities: BackendCapabilities { inner.capabilities }
+    nonisolated var events: AsyncStream<DebugEvent> { inner.events }
+
+    func setMode(shouldFail: Bool, files: [String]) {
+        self.shouldFail = shouldFail
+        self.stubFiles = files
+    }
+
+    func testConnection(config: TargetConnectionConfig) async -> ConnectionTestResult {
+        await inner.testConnection(config: config)
+    }
+
+    func connect(config: TargetConnectionConfig) async throws -> SessionInfo {
+        try await inner.connect(config: config)
+    }
+
+    func disconnect(killTarget: Bool) async throws {
+        try await inner.disconnect(killTarget: killTarget)
+    }
+
+    func loadSymbols(path: String, textOffset: Address?) async throws {
+        try await inner.loadSymbols(path: path, textOffset: textOffset)
+    }
+
+    func setArchitecture(_ arch: TargetArchitecture) async throws {
+        try await inner.setArchitecture(arch)
+    }
+
+    func setDisassemblySyntax(_ syntax: DisassemblySyntax) async throws {
+        try await inner.setDisassemblySyntax(syntax)
+    }
+
+    func continueExecution() async throws { try await inner.continueExecution() }
+    func interrupt() async throws { try await inner.interrupt() }
+    func stepOver(granularity: StepGranularity) async throws { try await inner.stepOver(granularity: granularity) }
+    func stepInto(granularity: StepGranularity) async throws { try await inner.stepInto(granularity: granularity) }
+    func stepOut() async throws { try await inner.stepOut() }
+    func runToAddress(_ address: Address) async throws { try await inner.runToAddress(address) }
+    func setProgramCounter(_ address: Address) async throws { try await inner.setProgramCounter(address) }
+    func addBreakpoint(_ spec: BreakpointSpec) async throws -> Breakpoint { try await inner.addBreakpoint(spec) }
+    func removeBreakpoint(id: String) async throws { try await inner.removeBreakpoint(id: id) }
+    func setBreakpointEnabled(id: String, enabled: Bool) async throws { try await inner.setBreakpointEnabled(id: id, enabled: enabled) }
+    func setBreakpointCondition(id: String, condition: String?) async throws { try await inner.setBreakpointCondition(id: id, condition: condition) }
+    func listBreakpoints() async throws -> [Breakpoint] { try await inner.listBreakpoints() }
+    func fetchThreads() async throws -> [ThreadInfo] { try await inner.fetchThreads() }
+    func selectThread(id: String) async throws { try await inner.selectThread(id: id) }
+    func selectFrame(index: Int) async throws { try await inner.selectFrame(index: index) }
+    func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame] {
+        try await inner.fetchStackFrames(threadID: threadID, range: range)
+    }
+    func fetchRegisters(threadID: String?, frameIndex: Int) async throws -> [RegisterValue] {
+        try await inner.fetchRegisters(threadID: threadID, frameIndex: frameIndex)
+    }
+    func writeRegister(name: String, hexValue: String) async throws {
+        try await inner.writeRegister(name: name, hexValue: hexValue)
+    }
+    func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
+        try await inner.disassemble(range: range, mode: mode)
+    }
+    func fetchVirtualSource(path: String) async -> String? {
+        await inner.fetchVirtualSource(path: path)
+    }
+    func fetchSourceFiles() async throws -> [String] {
+        if shouldFail {
+            throw BackendError.commandFailed(
+                command: "Mock.AllClasses",
+                message: "Simulated source list failure"
+            )
+        }
+        return stubFiles
+    }
+    func readMemory(address: Address, count: Int, space: MemorySpace) async throws -> MemoryChunk {
+        try await inner.readMemory(address: address, count: count, space: space)
+    }
+    func writeMemory(address: Address, bytes: Data) async throws {
+        try await inner.writeMemory(address: address, bytes: bytes)
+    }
+    func fetchMemoryRegions() async throws -> [MemoryRegion] {
+        try await inner.fetchMemoryRegions()
+    }
+    func fetchLocals(threadID: String?, frameIndex: Int) async throws -> [VariableNode] {
+        try await inner.fetchLocals(threadID: threadID, frameIndex: frameIndex)
+    }
+    func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
+        try await inner.createWatch(expression: expression, frameIndex: frameIndex)
+    }
+    func expandVariable(id: String) async throws -> VariableNode {
+        try await inner.expandVariable(id: id)
+    }
+    func updateVariables() async throws -> [VariableDelta] {
+        try await inner.updateVariables()
+    }
+    func evaluateExpression(_ expr: String, frameIndex: Int) async throws -> EvalResult {
+        try await inner.evaluateExpression(expr, frameIndex: frameIndex)
+    }
+    func executeConsoleCommand(_ command: String) async throws -> String {
+        try await inner.executeConsoleCommand(command)
+    }
+    func executeMonitorCommand(_ command: String) async throws -> String {
+        try await inner.executeMonitorCommand(command)
     }
 }

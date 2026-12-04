@@ -369,9 +369,6 @@ public struct MainWindowView: View {
             HStack(spacing: 8) {
                 Button {
                     isSourceFilesPopoverPresented.toggle()
-                    if isSourceFilesPopoverPresented {
-                        Task { await store.refreshAvailableSourceFiles() }
-                    }
                 } label: {
                     Label("Files", systemImage: "folder")
                         .font(.caption)
@@ -380,7 +377,11 @@ public struct MainWindowView: View {
                 .controlSize(.small)
                 .help("List and open project / debuggee source files")
                 .popover(isPresented: $isSourceFilesPopoverPresented, arrowEdge: .bottom) {
-                    sourceFilesBrowserPopover
+                    SourceFilesBrowserPopover(
+                        store: store,
+                        isPresented: $isSourceFilesPopoverPresented,
+                        searchQuery: $sourceFileSearchQuery
+                    )
                 }
 
                 Image(systemName: "doc.text")
@@ -545,91 +546,162 @@ public struct MainWindowView: View {
         }
     }
 
-    private var sourceFilesBrowserPopover: some View {
-        let query = sourceFileSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = query.isEmpty
-            ? store.availableSourceFiles
-            : store.availableSourceFiles.filter { $0.localizedCaseInsensitiveContains(query) }
+    private struct SourceFilesBrowserPopover: View {
+        @Bindable var store: DebugStore
+        @Binding var isPresented: Bool
+        @Binding var searchQuery: String
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("Source Files (\(filtered.count))")
-                    .font(.headline)
-                Spacer()
-                Button("Open File…") {
-                    let panel = NSOpenPanel()
-                    panel.title = "Open Source File"
-                    panel.canChooseFiles = true
-                    panel.canChooseDirectories = false
-                    panel.allowsMultipleSelection = true
-                    if panel.runModal() == .OK {
-                        for url in panel.urls {
-                            store.openSourceFile(path: url.path)
-                        }
-                        isSourceFilesPopoverPresented = false
+        var body: some View {
+            let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let filtered = query.isEmpty
+                ? store.availableSourceFiles
+                : store.availableSourceFiles.filter { $0.localizedCaseInsensitiveContains(query) }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Source Files (\(filtered.count))")
+                        .font(.headline)
+                    if store.isRefreshingSourceFiles {
+                        ProgressView()
+                            .controlSize(.small)
+                            .help("Loading source files from debugger…")
                     }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                    Spacer()
+                    Button("Add Folder…") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Add Source Search Folder"
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = true
+                        if panel.runModal() == .OK {
+                            var addedNew = false
+                            for url in panel.urls {
+                                if !store.sourceSearchRoots.contains(url.path) {
+                                    addedNew = true
+                                }
+                                store.addSourceSearchRoot(url.path)
+                            }
+                            if !addedNew {
+                                Task { await store.refreshAvailableSourceFiles() }
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Add a local folder containing project source files")
 
-                Button {
-                    Task { await store.refreshAvailableSourceFiles() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Button("Open File…") {
+                        let panel = NSOpenPanel()
+                        panel.title = "Open Source File"
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = false
+                        panel.allowsMultipleSelection = true
+                        if panel.runModal() == .OK {
+                            for url in panel.urls {
+                                store.openSourceFile(path: url.path)
+                            }
+                            isPresented = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        Task { await store.refreshAvailableSourceFiles() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(store.isRefreshingSourceFiles)
+                    .help("Refresh source file list")
                 }
-                .buttonStyle(.borderless)
-                .help("Refresh source file list")
+
+                TextField("Filter files…", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+
+                if let errorMessage = store.sourceFilesError {
+                    Text(errorMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+
+                Divider()
+
+                if filtered.isEmpty {
+                    emptyStateView(hasQuery: !query.isEmpty)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(filtered, id: \.self) { path in
+                                let isOpen = store.openSourceTabs.contains { $0.path == path }
+                                Button {
+                                    store.openSourceFile(path: path)
+                                    isPresented = false
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isOpen ? "doc.text.fill" : "doc.text")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(isOpen ? Color.accentColor : Color.secondary)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text((path as NSString).lastPathComponent)
+                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(.primary)
+                                            Text(path)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.head)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 300)
+                }
             }
+            .padding(12)
+            .frame(width: 440)
+            .task {
+                await store.refreshAvailableSourceFiles()
+            }
+        }
 
-            TextField("Filter files…", text: $sourceFileSearchQuery)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
-
-            Divider()
-
-            if filtered.isEmpty {
-                Text("No source files found. Click Open File… or add a source folder.")
+        @ViewBuilder
+        private func emptyStateView(hasQuery: Bool) -> some View {
+            if store.isRefreshingSourceFiles {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Querying loaded source files…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 12)
+            } else if hasQuery {
+                Text("No files match \"\(searchQuery)\".")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            } else if store.architecture == .jvm && store.stackFrames.isEmpty && store.sourceFilesError == nil {
+                Text("No user classes loaded yet (JVM may still be at startup). Continue to a breakpoint or click Add Folder… / Open File…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(filtered, id: \.self) { path in
-                            let isOpen = store.openSourceTabs.contains { $0.path == path }
-                            Button {
-                                store.openSourceFile(path: path)
-                                isSourceFilesPopoverPresented = false
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isOpen ? "doc.text.fill" : "doc.text")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(isOpen ? Color.accentColor : Color.secondary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text((path as NSString).lastPathComponent)
-                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                            .foregroundStyle(.primary)
-                                        Text(path)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.head)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 300)
+                Text("No source files found. Click Add Folder… or Open File…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
             }
         }
-        .padding(12)
-        .frame(width: 400)
     }
 
     private var disassemblyPane: some View {

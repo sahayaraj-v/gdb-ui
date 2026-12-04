@@ -573,4 +573,169 @@ final class JDWPIntegrationTests: XCTestCase {
 
         await store.disconnect(killTarget: true)
     }
+
+    @MainActor
+    func testJDWPPackagedMultiClassAllClassesFallbackAndDebugStoreBrowser() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-multifile")
+        let fm = FileManager.default
+        let vendorSrcDir = (workspace.path as NSString).appendingPathComponent("vendor-src")
+        let srcDir = (workspace.path as NSString).appendingPathComponent("src")
+        let classesDir = (workspace.path as NSString).appendingPathComponent("classes")
+
+        let vendorPkgDir = (vendorSrcDir as NSString).appendingPathComponent("com/vendor/lib")
+        let extraPkgDir = (srcDir as NSString).appendingPathComponent("com/acme/extra")
+        let appPkgDir = (srcDir as NSString).appendingPathComponent("com/acme/app")
+        try fm.createDirectory(atPath: vendorPkgDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: extraPkgDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: appPkgDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: classesDir, withIntermediateDirectories: true)
+
+        let vendorFile = (vendorPkgDir as NSString).appendingPathComponent("VendorLib.java")
+        try """
+        package com.vendor.lib;
+
+        public class VendorLib {
+            public static int compute(int x) {
+                return x * 2 + 1;
+            }
+        }
+        """.write(toFile: vendorFile, atomically: true, encoding: .utf8)
+
+        // Compile VendorLib without debug attributes (-g:none) so ReferenceType.SourceFile
+        // fails with ABSENT_INFORMATION and exercises inferredSourcePath fallback.
+        let vendorCompile = try ToolchainProbe.runSync(
+            executable: javaTools.javac,
+            arguments: ["-g:none", "-d", classesDir, vendorFile],
+            timeoutSeconds: 30.0
+        )
+        XCTAssertEqual(vendorCompile.exitCode, 0, "Vendor javac failed: \(vendorCompile.stderr)")
+
+        var appFiles: [String] = []
+        var callSumTerms: [String] = []
+        for idx in 0..<35 {
+            let className = String(format: "Extra%02d", idx)
+            let path = (extraPkgDir as NSString).appendingPathComponent("\(className).java")
+            try """
+            package com.acme.extra;
+
+            public class \(className) {
+                public static int val() { return \(idx); }
+            }
+            """.write(toFile: path, atomically: true, encoding: .utf8)
+            appFiles.append(path)
+            callSumTerms.append("\(className).val()")
+        }
+
+        let mainFile = (appPkgDir as NSString).appendingPathComponent("DemoMain.java")
+        try """
+        package com.acme.app;
+
+        import com.vendor.lib.VendorLib;
+        import com.acme.extra.*;
+
+        public class DemoMain {
+            public static int onReady(int total) {
+                return total;
+            }
+
+            public static void main(String[] args) {
+                int sum = VendorLib.compute(10);
+                sum += \(callSumTerms.joined(separator: " + "));
+                System.out.println(onReady(sum));
+            }
+        }
+        """.write(toFile: mainFile, atomically: true, encoding: .utf8)
+        appFiles.append(mainFile)
+
+        let appCompile = try ToolchainProbe.runSync(
+            executable: javaTools.javac,
+            arguments: ["-g", "-cp", classesDir, "-d", classesDir] + appFiles,
+            timeoutSeconds: 30.0
+        )
+        XCTAssertEqual(appCompile.exitCode, 0, "App javac failed: \(appCompile.stderr)")
+
+        let placeholderFile = (workspace.path as NSString).appendingPathComponent("Placeholder.java")
+        try "class Placeholder {}\n".write(toFile: placeholderFile, atomically: true, encoding: .utf8)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: classesDir,
+            mainClass: "com.acme.app.DemoMain"
+        )
+        defer { target.stop() }
+
+        let registry = BackendRegistry()
+        registry.register(JDWPBackend.descriptor)
+        let store = DebugStore(registry: registry)
+        store.sourceSearchRoots = []
+
+        await store.connect(config: TargetConnectionConfig(
+            backendID: "jdwp",
+            transport: .remoteTCP,
+            host: "127.0.0.1",
+            port: target.port,
+            architecture: .jvm
+        ))
+        XCTAssertTrue(store.status.isConnected)
+
+        // Open a user tab so availableSourceFiles is non-empty (count == openSourceTabs.count)
+        // before user classes have loaded; JVM stop refresh must still query AllClasses.
+        store.openSourceFile(path: placeholderFile)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        store.sourceSearchRoots = []
+        store.addBreakpoint(BreakpointSpec(location: "DemoMain.java:8"))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        store.continueExecution()
+
+        let deadline = Date().addingTimeInterval(15.0)
+        while Date() < deadline {
+            if case .paused(let stop) = store.status, stop.reason == .breakpointHit,
+               !store.isRefreshingSourceFiles,
+               store.availableSourceFiles.contains("com/acme/app/DemoMain.java") {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertNil(store.sourceFilesError)
+        XCTAssertFalse(store.isRefreshingSourceFiles)
+        XCTAssertTrue(
+            store.availableSourceFiles.contains("com/acme/app/DemoMain.java"),
+            "Expected com/acme/app/DemoMain.java in availableSourceFiles, got: \(store.availableSourceFiles)"
+        )
+        XCTAssertTrue(
+            store.availableSourceFiles.contains("com/vendor/lib/VendorLib.java"),
+            "Expected -g:none VendorLib fallback com/vendor/lib/VendorLib.java in availableSourceFiles, got: \(store.availableSourceFiles)"
+        )
+        XCTAssertTrue(
+            store.availableSourceFiles.contains("com/acme/extra/Extra00.java"),
+            "Expected Extra00.java in availableSourceFiles, got: \(store.availableSourceFiles)"
+        )
+        XCTAssertTrue(
+            store.availableSourceFiles.contains("com/acme/extra/Extra34.java"),
+            "Expected Extra34.java beyond SourceFile RPC cap in availableSourceFiles, got: \(store.availableSourceFiles)"
+        )
+        XCTAssertFalse(store.availableSourceFiles.contains("java/lang/Object.java"))
+
+        store.addSourceSearchRoot(srcDir)
+        let rootDeadline = Date().addingTimeInterval(3.0)
+        while Date() < rootDeadline {
+            if !store.isRefreshingSourceFiles && store.availableSourceFiles.contains(mainFile) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(
+            store.availableSourceFiles.contains(mainFile),
+            "Expected addSourceSearchRoot(\(srcDir)) to add \(mainFile), got: \(store.availableSourceFiles)"
+        )
+        XCTAssertFalse(store.isRefreshingSourceFiles)
+
+        await store.disconnect(killTarget: true)
+    }
 }

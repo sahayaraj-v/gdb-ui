@@ -176,4 +176,43 @@ final class BackendJDWPTests: XCTestCase {
         XCTAssertTrue(inferred.contains("com/app/OrderController.java"))
         XCTAssertTrue(inferred.contains("com/vendor/Lib499.java"))
     }
+
+    func testAllClassesPackagePaths4ByteIDsAndVendorInference() throws {
+        let signatures = [
+            "Ljava/lang/String;",
+            "Lsun/misc/Unsafe;",
+            "[Lcom/acme/app/OrderService;",
+            "Lcom/acme/app/OrderService$Builder;",
+            "Lcom/acme/app/OrderService$$Lambda$1;",
+            "Lcom/acme/app/OrderService;",
+            "Lorg/springframework/boot/SpringApplication;",
+            "Lcom/google/common/collect/ImmutableList;",
+            "LQuickSort;"
+        ]
+
+        var w = JDWPWriter()
+        w.writeInt32(Int32(signatures.count))
+        for (idx, sig) in signatures.enumerated() {
+            w.writeByte(1)
+            w.writeID(UInt64(idx + 100), size: 4)
+            w.writeString(sig)
+            w.writeInt32(7)
+        }
+
+        let entries = try JDWPBackend.parseAllClassesPayload(w.data, referenceTypeIDSize: 4)
+        XCTAssertEqual(entries.count, signatures.count)
+        XCTAssertEqual(entries[5].classID, 105)
+        XCTAssertEqual(JDWPBackend.packagePath(fromSignature: "Lcom/acme/app/OrderService;"), "com/acme/app")
+        XCTAssertEqual(JDWPBackend.packagePath(fromSignature: "LQuickSort;"), "")
+
+        let inferred = entries.compactMap { JDWPBackend.inferredSourcePath(fromSignature: $0.signature) }
+        XCTAssertFalse(inferred.contains("java/lang/String.java"))
+        XCTAssertFalse(inferred.contains("sun/misc/Unsafe.java"))
+        XCTAssertFalse(inferred.contains("com/acme/app/OrderService$Builder.java"))
+        XCTAssertFalse(inferred.contains("com/acme/app/OrderService$$Lambda$1.java"))
+        XCTAssertTrue(inferred.contains("com/acme/app/OrderService.java"))
+        XCTAssertTrue(inferred.contains("org/springframework/boot/SpringApplication.java"))
+        XCTAssertTrue(inferred.contains("com/google/common/collect/ImmutableList.java"))
+        XCTAssertTrue(inferred.contains("QuickSort.java"))
+    }
 }

@@ -1060,18 +1060,26 @@ public actor JDWPBackend: DebuggerBackend {
         // Prioritize non-vendor classes (scanning most recently loaded first) for exact
         // ReferenceType.SourceFile RPCs, then fall back to signature-derived paths so no
         // loaded class is ever dropped when AllClasses contains > 400 classes.
-        let maxSourceFileRPCs = 50
+        // Bound both RPC count and total wall time so slow/dropped SourceFile replies
+        // never stall populating the Source Files browser.
+        let maxSourceFileRPCs = 30
+        let rpcDeadline = Date().addingTimeInterval(1.5)
         var rpcCount = 0
+        var rpcTransportFailed = false
         for entry in appLookupCandidates.reversed() {
-            if rpcCount < maxSourceFileRPCs {
+            if !rpcTransportFailed && rpcCount < maxSourceFileRPCs && Date() < rpcDeadline && isConnected {
                 rpcCount += 1
-                if let srcName = await fetchSourceFileName(classID: entry.classID) {
+                let lookup = await fetchSourceFileNameChecked(classID: entry.classID, timeoutSeconds: 2.0)
+                if let srcName = lookup.name {
                     let pkg = Self.packagePath(fromSignature: entry.signature)
                     let rel = pkg.isEmpty ? srcName : "\(pkg)/\(srcName)"
                     if seen.insert(rel).inserted {
                         files.append(rel)
                     }
                     continue
+                }
+                if lookup.transportFailed {
+                    rpcTransportFailed = true
                 }
             }
             if let inferred = Self.inferredSourcePath(fromSignature: entry.signature),
@@ -1580,17 +1588,32 @@ public actor JDWPBackend: DebuggerBackend {
         return nil
     }
 
-    private func fetchSourceFileName(classID: UInt64) async -> String? {
-        if let cached = classSourceFileCache[classID] { return cached }
+    private func fetchSourceFileName(classID: UInt64, timeoutSeconds: TimeInterval = 10.0) async -> String? {
+        await fetchSourceFileNameChecked(classID: classID, timeoutSeconds: timeoutSeconds).name
+    }
+
+    private func fetchSourceFileNameChecked(
+        classID: UInt64,
+        timeoutSeconds: TimeInterval = 10.0
+    ) async -> (name: String?, transportFailed: Bool) {
+        if let cached = classSourceFileCache[classID] { return (cached, false) }
+        guard isConnected else { return (nil, true) }
         var w = JDWPWriter()
         w.writeID(classID, size: idSizes.referenceTypeIDSize)
-        guard let rep = try? await sendChecked(set: 2, command: 7, payload: w.data) else { return nil }
-        var r = JDWPReader(rep.payload)
-        if let name = try? r.readString(), !name.isEmpty {
-            classSourceFileCache[classID] = name
-            return name
+        do {
+            let rep = try await transport.sendCommand(set: 2, command: 7, payload: w.data, timeoutSeconds: timeoutSeconds)
+            guard rep.errorCode == 0 else {
+                return (nil, false)
+            }
+            var r = JDWPReader(rep.payload)
+            if let name = try? r.readString(), !name.isEmpty {
+                classSourceFileCache[classID] = name
+                return (name, false)
+            }
+            return (nil, false)
+        } catch {
+            return (nil, true)
         }
-        return nil
     }
 
     private func fetchMethods(classID: UInt64) async -> [MethodEntry] {
