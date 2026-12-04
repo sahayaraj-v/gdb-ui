@@ -25,6 +25,7 @@ public actor JDWPBackend: DebuggerBackend {
     private var selectedFrameIndex: Int = 0
     private var cachedFrames: [CachedFrame] = []
     private var activeStepRequestID: Int32?
+    private var activeRunToRequestID: Int32?
     private var managedBreakpoints: [ManagedBP] = []
     private var nextBPID: Int = 1
     private var watches: [VariableNode] = []
@@ -226,6 +227,8 @@ public actor JDWPBackend: DebuggerBackend {
         hasExited = false
         currentThreadID = 0
         selectedFrameIndex = 0
+        activeStepRequestID = nil
+        activeRunToRequestID = nil
         cachedFrames.removeAll()
         managedBreakpoints.removeAll()
         watches.removeAll()
@@ -270,25 +273,46 @@ public actor JDWPBackend: DebuggerBackend {
     }
 
     public func stepOut() async throws {
+        if cachedFrames.isEmpty {
+            throw BackendError.commandFailed(
+                command: "stepOut",
+                message: "Cannot Step Out before execution enters a Java method (use Continue or Step Into)"
+            )
+        }
         try await performStep(depth: 2, granularity: .sourceLine) // OUT = 2
     }
 
     public func runToAddress(_ address: Address) async throws {
-        guard let top = cachedFrames.first else { throw BackendError.unsupportedCapability("Run to bytecode index") }
-        let reqID = try await setLocationBreakpoint(
-            typeTag: top.typeTag,
-            classID: top.classID,
-            methodID: top.methodID,
+        let frameIdx = (selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count) ? selectedFrameIndex : 0
+        guard frameIdx < cachedFrames.count else {
+            throw BackendError.unsupportedCapability("Run to bytecode index (no active Java frame)")
+        }
+        let targetFrame = cachedFrames[frameIdx]
+        await clearActiveStepIfNeeded()
+        activeRunToRequestID = try await setLocationBreakpoint(
+            typeTag: targetFrame.typeTag,
+            classID: targetFrame.classID,
+            methodID: targetFrame.methodID,
             codeIndex: address.rawValue,
             oneShot: true
         )
-        _ = reqID
-        try await continueExecution()
+        _ = try await sendChecked(set: 1, command: 9) // VirtualMachine.Resume
+        if !hasExited {
+            eventContinuation.yield(.running(threadID: currentThreadID > 0 ? String(currentThreadID) : nil))
+        }
     }
 
     public func setProgramCounter(_ address: Address) async throws {
         throw BackendError.unsupportedCapability("Set Program Counter in JVM")
     }
+
+    private static let excludedStepPackages = [
+        "java.*",
+        "javax.*",
+        "sun.*",
+        "com.sun.*",
+        "jdk.*"
+    ]
 
     private func performStep(depth: Int32, granularity: StepGranularity) async throws {
         guard currentThreadID != 0 else {
@@ -296,20 +320,30 @@ public actor JDWPBackend: DebuggerBackend {
         }
         await clearActiveStepIfNeeded()
 
+        let exclusions = (granularity == .sourceLine) ? Self.excludedStepPackages : []
+        let modCount = Int32(2 + exclusions.count)
+
         var w = JDWPWriter()
         w.writeByte(1) // EventKind: SINGLE_STEP
         w.writeByte(2) // SuspendPolicy: SUSPEND_ALL
-        w.writeInt32(2) // 2 modifiers: Count + Step
+        w.writeInt32(modCount)
 
-        // Modifier 1: Count = 1 (one-shot)
-        w.writeByte(1)
-        w.writeInt32(1)
-
-        // Modifier 2: Step (modKind = 10)
+        // Modifier 1: Step (modKind = 10)
         w.writeByte(10)
         w.writeID(currentThreadID, size: idSizes.objectIDSize)
         w.writeInt32(granularity == .instruction ? 0 : 1) // MIN = 0, LINE = 1
         w.writeInt32(depth) // INTO = 0, OVER = 1, OUT = 2
+
+        // Modifiers 2..N: ClassExclude (modKind = 6) BEFORE Count so excluded JDK frames
+        // do not consume the one-shot Count filter.
+        for pattern in exclusions {
+            w.writeByte(6) // ClassExclude
+            w.writeString(pattern)
+        }
+
+        // Last Modifier: Count = 1 (one-shot)
+        w.writeByte(1)
+        w.writeInt32(1)
 
         let reply = try await sendChecked(set: 15, command: 1, payload: w.data)
         var reader = JDWPReader(reply.payload)
@@ -327,6 +361,13 @@ public actor JDWPBackend: DebuggerBackend {
             var w = JDWPWriter()
             w.writeByte(1) // SINGLE_STEP
             w.writeInt32(reqID)
+            _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
+        }
+        if let runToID = activeRunToRequestID {
+            activeRunToRequestID = nil
+            var w = JDWPWriter()
+            w.writeByte(2) // BREAKPOINT
+            w.writeInt32(runToID)
             _ = try? await transport.sendCommand(set: 15, command: 2, payload: w.data)
         }
     }
@@ -1121,7 +1162,28 @@ public actor JDWPBackend: DebuggerBackend {
 
         switch cmd {
         case "help", "?":
-            return "JDWP console commands: version, threads, bt, locals, eval <expr>, classes [filter]\n"
+            return "JDWP console commands: c/continue, n/next, s/step, fin/out, ni, si, pause, version, threads, bt, locals, eval <expr>, classes [filter]\n"
+        case "c", "cont", "continue":
+            try await continueExecution()
+            return "Resumed JVM execution.\n"
+        case "n", "next":
+            try await stepOver(granularity: .sourceLine)
+            return ""
+        case "s", "step":
+            try await stepInto(granularity: .sourceLine)
+            return ""
+        case "fin", "finish", "out", "stepout":
+            try await stepOut()
+            return ""
+        case "ni", "nexti":
+            try await stepOver(granularity: .instruction)
+            return ""
+        case "si", "stepi":
+            try await stepInto(granularity: .instruction)
+            return ""
+        case "pause", "interrupt":
+            try await interrupt()
+            return ""
         case "version":
             let rep = try await sendChecked(set: 1, command: 1)
             var r = JDWPReader(rep.payload)
@@ -1211,6 +1273,9 @@ public actor JDWPBackend: DebuggerBackend {
 
                 currentThreadID = tid
                 if kind == 1 { activeStepRequestID = nil }
+                if kind == 2, activeRunToRequestID == reqID {
+                    activeRunToRequestID = nil
+                }
 
                 var bpID: String? = nil
                 var matchedCondition: String? = nil

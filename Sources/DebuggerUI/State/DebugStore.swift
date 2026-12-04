@@ -992,7 +992,10 @@ public final class DebugStore {
             if !out.isEmpty {
                 self.appendConsole(.debugger, out)
             }
-            await self.refreshAll(forceFull: false)
+            await Task.yield()
+            if self.status.isPaused {
+                await self.refreshAll(forceFull: false)
+            }
         }
     }
 

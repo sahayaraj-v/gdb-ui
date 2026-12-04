@@ -935,12 +935,13 @@ public struct CommandPaletteOverlay: View {
     }
 
     private var actions: [PaletteAction] {
+        let insnUnit = (store.architecture == .jvm) ? "bytecode instruction" : "machine instruction"
         var list: [PaletteAction] = [
             PaletteAction(title: "Switch to Source Perspective (⌘1)", subtitle: "Calm source-first layout") { store.perspective = .sourceFirst },
             PaletteAction(title: "Switch to Hybrid Perspective (⌘2)", subtitle: "Synced Source + Disassembly + Registers") { store.perspective = .hybrid },
-            PaletteAction(title: "Switch to Low-Level Perspective (⌘3)", subtitle: "Classic OllyDbg/x64dbg 4-pane layout") { store.perspective = .reversing },
-            PaletteAction(title: "Step Over Instruction (ni)", subtitle: "Execute next machine instruction") { store.stepOver(granularity: .instruction) },
-            PaletteAction(title: "Step Into Instruction (si)", subtitle: "Step into next machine instruction") { store.stepInto(granularity: .instruction) },
+            PaletteAction(title: "Switch to Low-Level Perspective (⌘3)", subtitle: "Low-level multi-pane workspace") { store.perspective = .reversing },
+            PaletteAction(title: "Step Over Instruction (ni)", subtitle: "Execute next \(insnUnit)") { store.stepOver(granularity: .instruction) },
+            PaletteAction(title: "Step Into Instruction (si)", subtitle: "Step into next \(insnUnit)") { store.stepInto(granularity: .instruction) },
             PaletteAction(title: "Toggle Mixed Source/Disassembly", subtitle: "Interleave source lines inside disassembly") {
                 store.setDisassemblyMode(store.disassemblyMode == .mixedSourceAndAssembly ? .assemblyOnly : .mixedSourceAndAssembly)
             },
@@ -953,17 +954,21 @@ public struct CommandPaletteOverlay: View {
             PaletteAction(title: "Reset Disassembly Columns", subtitle: "Restore all default Disassembly columns") {
                 store.resetDisassemblyColumns()
             },
-            PaletteAction(title: "QEMU Monitor: info mem", subtitle: "Dump live MMU page table mappings") {
-                store.activeBottomTab = .console
-                store.executeMonitor("info mem")
-            },
-            PaletteAction(title: "QEMU Monitor: system_reset", subtitle: "Reset QEMU virtual machine") {
-                store.executeMonitor("system_reset")
-            },
             PaletteAction(title: "Connect / Switch Backend (⌘⇧C)", subtitle: "Open backend connection dialog") {
                 store.isConnectionSheetPresented = true
             }
         ]
+        if store.capabilities.contains(.monitorCommands) {
+            list.insert(contentsOf: [
+                PaletteAction(title: "QEMU Monitor: info mem", subtitle: "Dump live MMU page table mappings") {
+                    store.activeBottomTab = .console
+                    store.executeMonitor("info mem")
+                },
+                PaletteAction(title: "QEMU Monitor: system_reset", subtitle: "Reset QEMU virtual machine") {
+                    store.executeMonitor("system_reset")
+                }
+            ], at: list.count - 1)
+        }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let addr = Address(hexString: trimmed) {
