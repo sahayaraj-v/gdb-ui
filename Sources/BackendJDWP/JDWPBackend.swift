@@ -1023,7 +1023,13 @@ public actor JDWPBackend: DebuggerBackend {
     }
 
     public func fetchSourceFiles() async throws -> [String] {
-        let reply = try await sendChecked(set: 1, command: 3) // VirtualMachine.AllClasses
+        let reply = try await transport.sendCommand(set: 1, command: 3, timeoutSeconds: 20.0) // VirtualMachine.AllClasses
+        guard reply.errorCode == 0 else {
+            throw BackendError.commandFailed(
+                command: "VirtualMachine.AllClasses (1,3)",
+                message: "JDWP error \(reply.errorCode) (\(JDWPProtocolDescriber.errorName(reply.errorCode)))"
+            )
+        }
         let entries = try Self.parseAllClassesPayload(reply.payload, referenceTypeIDSize: idSizes.referenceTypeIDSize)
 
         var seen = Set<String>()
@@ -1054,7 +1060,7 @@ public actor JDWPBackend: DebuggerBackend {
         // Prioritize non-vendor classes (scanning most recently loaded first) for exact
         // ReferenceType.SourceFile RPCs, then fall back to signature-derived paths so no
         // loaded class is ever dropped when AllClasses contains > 400 classes.
-        let maxSourceFileRPCs = 200
+        let maxSourceFileRPCs = 50
         var rpcCount = 0
         for entry in appLookupCandidates.reversed() {
             if rpcCount < maxSourceFileRPCs {

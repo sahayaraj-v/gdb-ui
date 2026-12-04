@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_NAME="gdb-ui"
-EXECUTABLE_NAME="GDBUIApp"
+EXECUTABLE_NAME="GDBUI"
 BUNDLE_ID="dev.sahayaraj.gdb-ui"
 VERSION="${1:-0.1.0}"
 

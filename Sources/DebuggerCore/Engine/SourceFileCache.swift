@@ -29,14 +29,18 @@ public actor SourceFileCache {
 
         // 2. Search relative to symbol directory, working directory, and user-chosen source roots
         let candidateSuffixes = buildSuffixCandidates(fullPath: fullPath, relativeFile: relativeFile)
+        let subRoots = ["", "src/main/java", "src/test/java", "src/main/kotlin", "src"]
         for root in searchRoots where !root.isEmpty {
-            for suffix in candidateSuffixes {
-                let candidate = (root as NSString).appendingPathComponent(suffix)
-                if fm.fileExists(atPath: candidate),
-                   let content = try? String(contentsOfFile: candidate, encoding: .utf8) {
-                    let entry = (candidate, content.components(separatedBy: .newlines))
-                    cache[fullPath] = entry
-                    return entry
+            for sub in subRoots {
+                let effectiveRoot = sub.isEmpty ? root : (root as NSString).appendingPathComponent(sub)
+                for suffix in candidateSuffixes {
+                    let candidate = (effectiveRoot as NSString).appendingPathComponent(suffix)
+                    if fm.fileExists(atPath: candidate),
+                       let content = try? String(contentsOfFile: candidate, encoding: .utf8) {
+                        let entry = (candidate, content.components(separatedBy: .newlines))
+                        cache[fullPath] = entry
+                        return entry
+                    }
                 }
             }
         }

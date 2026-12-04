@@ -7,13 +7,40 @@ import BackendGDBMI3
 import BackendLLDB
 import BackendJDWP
 
+final class GDBUIAppDelegate: NSObject, NSApplicationDelegate {
+    private var windowObserver: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+        for window in NSApplication.shared.windows {
+            window.tabbingMode = .disallowed
+        }
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            MainActor.assumeIsolated {
+                (note.object as? NSWindow)?.tabbingMode = .disallowed
+            }
+        }
+    }
+}
+
 @main
-struct GDBUIApp: App {
+struct GDBUI: App {
+    @NSApplicationDelegateAdaptor(GDBUIAppDelegate.self) private var appDelegate
     @State private var store: DebugStore
     @State private var didAutoConnect: Bool = false
     private let autoConnectConfig: TargetConnectionConfig?
 
     init() {
+        NSWindow.allowsAutomaticWindowTabbing = false
+
         let cli = LaunchArguments.parse(CommandLine.arguments)
         if cli.showHelp {
             print(LaunchArguments.usage)
@@ -45,11 +72,12 @@ struct GDBUIApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("gdb-ui") {
+        Window("gdb-ui", id: "main") {
             MainWindowView(store: store)
                 .preferredColorScheme(.dark)
                 .task {
-                    // Ensure native foreground activation when launched via `swift run GDBUIApp`
+                    // Ensure native foreground activation when launched via `swift run GDBUI`
+                    NSWindow.allowsAutomaticWindowTabbing = false
                     NSApplication.shared.setActivationPolicy(.regular)
                     NSApplication.shared.activate(ignoringOtherApps: true)
 
@@ -60,6 +88,14 @@ struct GDBUIApp: App {
                 }
         }
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About gdb-ui") {
+                    showAboutPanel()
+                }
+            }
+
+            CommandGroup(replacing: .newItem) {}
+
             CommandMenu("Debug") {
                 Button("Connect / Switch Backend…") { store.isConnectionSheetPresented = true }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
@@ -138,5 +174,46 @@ struct GDBUIApp: App {
                     .disabled(!store.navigationHistory.canGoForward)
             }
         }
+    }
+
+    @MainActor
+    private func showAboutPanel() {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let buildVersion = (info?["CFBundleVersion"] as? String) ?? shortVersion
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineSpacing = 3
+
+        let creditsText = """
+        Native macOS Source-First & Low-Level Debugger Frontend
+
+        Backends: GDB/MI3 · LLDB DAP · JDWP · Mock Kernel
+        Architectures: AArch64 · x86-64 · x86 · RISC-V · ARM32 · JVM Bytecode
+
+        https://github.com/sahayaraj-v/gdb-ui
+        """
+        let credits = NSAttributedString(
+            string: creditsText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph
+            ]
+        )
+
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: "gdb-ui",
+            .applicationVersion: shortVersion,
+            .version: buildVersion,
+            .credits: credits
+        ]
+        if let icon = NSApplication.shared.applicationIconImage {
+            options[.applicationIcon] = icon
+        }
+
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        NSApplication.shared.orderFrontStandardAboutPanel(options: options)
     }
 }

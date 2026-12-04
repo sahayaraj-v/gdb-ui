@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "BackendLLDB", targets: ["BackendLLDB"]),
         .library(name: "BackendJDWP", targets: ["BackendJDWP"]),
         .library(name: "DebuggerUI", targets: ["DebuggerUI"]),
-        .executable(name: "GDBUIApp", targets: ["GDBUIApp"])
+        .executable(name: "GDBUI", targets: ["GDBUI"])
     ],
     targets: [
         // Pure Swift protocol, immutable models, diff engine, branch analyzer (no UI, no GDB specifics)
@@ -59,7 +59,7 @@ let package = Package(
 
         // Native macOS executable wiring DebuggerUI with pluggable backends
         .executableTarget(
-            name: "GDBUIApp",
+            name: "GDBUI",
             dependencies: [
                 "DebuggerCore",
                 "DebuggerUI",
@@ -68,7 +68,7 @@ let package = Package(
                 "BackendLLDB",
                 "BackendJDWP"
             ],
-            path: "Sources/GDBUIApp",
+            path: "Sources/GDBUI",
             resources: [
                 .process("Resources")
             ]
@@ -99,6 +99,7 @@ let package = Package(
             name: "BackendIntegrationTests",
             dependencies: [
                 "DebuggerCore",
+                "DebuggerUI",
                 "BackendMock",
                 "BackendGDBMI3",
                 "BackendLLDB",

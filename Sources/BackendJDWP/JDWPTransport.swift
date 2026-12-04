@@ -395,19 +395,27 @@ public actor JDWPTransport {
 
     private func receiveExact(count: Int, over conn: NWConnection) async throws -> Data {
         guard count > 0 else { return Data() }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-            conn.receive(minimumIncompleteLength: count, maximumLength: count) { content, _, isComplete, error in
-                if let error {
-                    continuation.resume(throwing: BackendError.protocolError("JDWP read failed: \(error.localizedDescription)"))
-                } else if let content, content.count == count {
-                    continuation.resume(returning: content)
-                } else if isComplete {
-                    continuation.resume(throwing: BackendError.notConnected)
-                } else {
-                    continuation.resume(throwing: BackendError.protocolError("JDWP short read"))
+        var accumulated = Data()
+        accumulated.reserveCapacity(count)
+        while accumulated.count < count {
+            let remaining = count - accumulated.count
+            let chunkLimit = min(remaining, 65_536)
+            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: chunkLimit) { content, _, isComplete, error in
+                    if let error {
+                        continuation.resume(throwing: BackendError.protocolError("JDWP read failed: \(error.localizedDescription)"))
+                    } else if let content, !content.isEmpty {
+                        continuation.resume(returning: content)
+                    } else if isComplete {
+                        continuation.resume(throwing: BackendError.notConnected)
+                    } else {
+                        continuation.resume(throwing: BackendError.protocolError("JDWP short read"))
+                    }
                 }
             }
+            accumulated.append(chunk)
         }
+        return accumulated
     }
 
     private func readLoop(_ conn: NWConnection) async {

@@ -21,7 +21,7 @@ struct LaunchArguments {
     var useExtendedRemote: Bool?
 
     static let usage: String = """
-    Usage: GDBUIApp [options]
+    Usage: GDBUI [options]
 
     Backend Selection (auto-connects when --backend is provided; otherwise opens the connection window):
       -b, --backend <id>         Backend to connect with: gdb-mi3 (or gdb), lldb-dap (or lldb), jdwp (or java), mock

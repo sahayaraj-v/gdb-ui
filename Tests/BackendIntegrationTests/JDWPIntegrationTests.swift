@@ -1,5 +1,6 @@
 import XCTest
 import DebuggerCore
+@testable import DebuggerUI
 @testable import BackendJDWP
 
 final class JDWPIntegrationTests: XCTestCase {
@@ -516,5 +517,60 @@ final class JDWPIntegrationTests: XCTestCase {
             try? await backend.disconnect(killTarget: true)
             throw error
         }
+    }
+
+    @MainActor
+    func testJDWPDebugStorePopulatesSourceFilesFromAllClasses() async throws {
+        guard let javaTools = ToolchainProbe.workingJavaTools() else {
+            throw XCTSkip("JDK (javac/java) not available in environment")
+        }
+
+        let workspace = try TemporaryWorkspace(prefix: "jdwp-store-files")
+        let sourcePath = try ToolchainProbe.fixturePath("java_sort/QuickSort.java")
+        try TargetProcessLauncher.compileJava(javac: javaTools.javac, sourcePath: sourcePath, outputDirectory: workspace.path)
+        let partitionLine = try ToolchainProbe.findMarkerLine("BP_PARTITION", inFile: sourcePath)
+
+        let target = try TargetProcessLauncher.launchJDWPTarget(
+            java: javaTools.java,
+            classpath: workspace.path,
+            mainClass: "QuickSort"
+        )
+        defer { target.stop() }
+
+        let registry = BackendRegistry()
+        registry.register(JDWPBackend.descriptor)
+        let store = DebugStore(registry: registry)
+        store.sourceSearchRoots = []
+
+        await store.connect(config: TargetConnectionConfig(
+            backendID: "jdwp",
+            transport: .remoteTCP,
+            host: "127.0.0.1",
+            port: target.port,
+            architecture: .jvm
+        ))
+        XCTAssertTrue(store.status.isConnected)
+
+        store.sourceSearchRoots = []
+        store.addBreakpoint(BreakpointSpec(location: "QuickSort.java:\(partitionLine)"))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        store.continueExecution()
+
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline {
+            if case .paused(let stop) = store.status, stop.reason == .breakpointHit,
+               store.availableSourceFiles.contains("QuickSort.java") {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        await store.refreshAvailableSourceFiles()
+        XCTAssertTrue(
+            store.availableSourceFiles.contains("QuickSort.java"),
+            "DebugStore.availableSourceFiles did not populate QuickSort.java from VirtualMachine.AllClasses: \(store.availableSourceFiles)"
+        )
+
+        await store.disconnect(killTarget: true)
     }
 }

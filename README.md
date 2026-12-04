@@ -17,7 +17,7 @@ Built around a **pluggable `DebuggerBackend` architecture**:
 open Package.swift
 
 # Or build & launch from Terminal:
-swift run GDBUIApp
+swift run GDBUI
 
 # Run headless unit tests (Core, MI3 Parser, JDWP, Mock Backend):
 swift test
