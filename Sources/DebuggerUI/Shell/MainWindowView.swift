@@ -313,8 +313,13 @@ public struct MainWindowView: View {
                     disassemblyPane
                         .frame(minWidth: 400)
                     VSplitView {
-                        RegistersPanel(store: store)
-                        LocalsAndWatchesPanel(store: store)
+                        if store.capabilities.contains(.registers) {
+                            RegistersPanel(store: store)
+                            LocalsAndWatchesPanel(store: store)
+                        } else {
+                            LocalsAndWatchesPanel(store: store)
+                            CallStackAndCoresPanel(store: store)
+                        }
                     }
                     .frame(minWidth: 280, idealWidth: 340, maxWidth: 460)
                 }
@@ -327,17 +332,29 @@ public struct MainWindowView: View {
                 HSplitView {
                     disassemblyPane
                         .frame(minWidth: 520)
-                    RegistersPanel(store: store)
-                        .frame(minWidth: 320, idealWidth: 380)
+                    if store.capabilities.contains(.registers) {
+                        RegistersPanel(store: store)
+                            .frame(minWidth: 320, idealWidth: 380)
+                    } else {
+                        LocalsAndWatchesPanel(store: store)
+                            .frame(minWidth: 320, idealWidth: 380)
+                    }
                 }
                 HSplitView {
-                    hexPane
-                        .frame(minWidth: 480)
-                    VSplitView {
-                        StackViewPanel(store: store)
+                    if store.capabilities.contains(.memoryRead) {
+                        hexPane
+                            .frame(minWidth: 480)
+                        VSplitView {
+                            StackViewPanel(store: store)
+                            CallStackAndCoresPanel(store: store)
+                        }
+                        .frame(minWidth: 320, idealWidth: 380)
+                    } else {
+                        ConsolePanel(store: store)
+                            .frame(minWidth: 480)
                         CallStackAndCoresPanel(store: store)
+                            .frame(minWidth: 320, idealWidth: 380)
                     }
-                    .frame(minWidth: 320, idealWidth: 380)
                 }
                 .frame(minHeight: 220, idealHeight: 280)
             }
@@ -732,7 +749,7 @@ public struct MainWindowView: View {
                 onFollowAddress: { store.followInDisassembly($0) },
                 onRunToAddress: { store.runToAddress($0) },
                 onSetProgramCounter: store.capabilities.contains(.setNextStatement) ? { store.setProgramCounter($0) } : nil,
-                onFollowInHex: { store.followInHex($0) },
+                onFollowInHex: store.capabilities.contains(.memoryRead) ? { store.followInHex($0) } : nil,
                 onToggleColumn: { store.toggleDisassemblyColumn($0) },
                 onResetColumns: { store.resetDisassemblyColumns() }
             )
@@ -835,10 +852,17 @@ public struct MainWindowView: View {
         }
     }
 
+    private var visibleBottomTabs: [BottomDrawerTab] {
+        if store.capabilities.contains(.memoryRead) {
+            return BottomDrawerTab.allCases
+        }
+        return [.console, .breakpoints]
+    }
+
     private var bottomDrawer: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                ForEach(BottomDrawerTab.allCases) { tab in
+                ForEach(visibleBottomTabs) { tab in
                     Button {
                         store.activeBottomTab = tab
                     } label: {

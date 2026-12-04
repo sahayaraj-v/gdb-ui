@@ -231,10 +231,18 @@ public final class DebugStore {
     private var memoryMapStale = true
 
     private var needsDisassembly: Bool { perspective != .sourceFirst }
-    private var needsRegisters: Bool { perspective != .sourceFirst || activeBottomTab == .stack }
-    private var needsHex: Bool { perspective == .reversing || activeBottomTab == .hex }
-    private var needsStack: Bool { perspective == .reversing || activeBottomTab == .stack }
-    private var needsMemoryMap: Bool { activeBottomTab == .memoryMap }
+    private var needsRegisters: Bool {
+        capabilities.contains(.registers) && (perspective != .sourceFirst || activeBottomTab == .stack)
+    }
+    private var needsHex: Bool {
+        capabilities.contains(.memoryRead) && (perspective == .reversing || activeBottomTab == .hex)
+    }
+    private var needsStack: Bool {
+        capabilities.contains(.memoryRead) && (perspective == .reversing || activeBottomTab == .stack)
+    }
+    private var needsMemoryMap: Bool {
+        capabilities.contains(.memoryRead) && activeBottomTab == .memoryMap
+    }
     public var isConnectionSheetPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
 
@@ -404,21 +412,7 @@ public final class DebugStore {
             decoded.backendID = backendID
             return decoded
         }
-        var fresh = TargetConnectionConfig()
-        fresh.backendID = backendID
-        switch backendID {
-        case "mock":
-            fresh.transport = .mockFixture
-        case "lldb-dap":
-            fresh.transport = .localProcess
-        case "jdwp":
-            fresh.transport = .remoteTCP
-            fresh.port = 5005
-            fresh.architecture = .jvm
-        default:
-            fresh.transport = .remoteTCP
-        }
-        return fresh
+        return registry.descriptor(forID: backendID)?.defaultConfig ?? TargetConnectionConfig(backendID: backendID)
     }
 
     public func saveConnectionConfig(_ config: TargetConnectionConfig) {
@@ -556,9 +550,9 @@ public final class DebugStore {
         if !config.workingDirectory.isEmpty {
             roots.append(config.workingDirectory)
         }
-        // Only derive source search roots from native binary/ELF paths for native backends.
+        // Only derive source search roots from native binary/ELF paths when backend declares native binary roots.
         // Never carry over sourceSearchRoots from prior sessions (e.g. Rust/LLDB into Java/JDWP).
-        if config.backendID == "lldb-dap" || config.backendID == "gdb-mi3" {
+        if registry.descriptor(forID: config.backendID)?.usesNativeBinarySourceRoots == true {
             for filePath in [config.executablePath, config.symbolFilePath] where !filePath.isEmpty {
                 var dir = (filePath as NSString).deletingLastPathComponent
                 for _ in 0..<4 where !dir.isEmpty && dir != "/" {
@@ -748,6 +742,9 @@ public final class DebugStore {
         }
         Task {
             registersStale = true
+            if let backend {
+                try? await backend.selectFrame(index: frame.level)
+            }
             if needsDisassembly {
                 await refreshDisassembly(around: frame.address)
                 disassemblyStale = false
@@ -1205,7 +1202,11 @@ public final class DebugStore {
         }
 
         if loadDisasm {
-            await refreshDisassembly(around: selectedDisasmAddress ?? activePC)
+            if let addr = selectedDisasmAddress ?? activePC {
+                await refreshDisassembly(around: addr)
+            } else if let activeFile = activeSourceFile {
+                await syncWorkspaceToSourceFile(path: activeFile, line: highlightedSourceLine ?? activeSourceLine)
+            }
             disassemblyStale = false
         }
 
@@ -1634,9 +1635,9 @@ public final class DebugStore {
 
     private func appendConsole(_ stream: ConsoleStream, _ text: String) {
         if stream == .log {
-            if text.hasPrefix("[MI3 >>>]") || text.hasPrefix("[DAP >>>]") {
+            if text.hasPrefix("[MI3 >>>]") || text.hasPrefix("[DAP >>>]") || text.hasPrefix("[JDWP >>>]") {
                 pulseWireTX()
-            } else if text.hasPrefix("[MI3 <<<]") || text.hasPrefix("[DAP <<<]") {
+            } else if text.hasPrefix("[MI3 <<<]") || text.hasPrefix("[DAP <<<]") || text.hasPrefix("[JDWP <<<]") {
                 pulseWireRX()
             }
         }

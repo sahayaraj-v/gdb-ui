@@ -7,7 +7,8 @@ public actor JDWPBackend: DebuggerBackend {
     public nonisolated let displayName: String = "Java (JDWP)"
     public nonisolated let capabilities: BackendCapabilities = [
         .mixedDisassembly,
-        .rawConsole
+        .rawConsole,
+        .addressBreakpoints
     ]
 
     public nonisolated let events: AsyncStream<DebugEvent>
@@ -21,6 +22,7 @@ public actor JDWPBackend: DebuggerBackend {
     private var hasExited = false
 
     private var currentThreadID: UInt64 = 0
+    private var selectedFrameIndex: Int = 0
     private var cachedFrames: [CachedFrame] = []
     private var activeStepRequestID: Int32?
     private var managedBreakpoints: [ManagedBP] = []
@@ -73,7 +75,10 @@ public actor JDWPBackend: DebuggerBackend {
             displayName: "Java (JDWP)",
             subtitle: "Attach to any JVM via JDWP TCP socket (-agentlib:jdwp, default port 5005)",
             iconSystemName: "cup.and.saucer",
-            capabilities: [.mixedDisassembly, .rawConsole],
+            connectionForm: .jdwpRemote,
+            defaultConfig: TargetConnectionConfig(backendID: "jdwp", transport: .remoteTCP, port: 5005, architecture: .jvm),
+            usesNativeBinarySourceRoots: false,
+            capabilities: [.mixedDisassembly, .rawConsole, .addressBreakpoints],
             factory: { JDWPBackend() }
         )
     }
@@ -214,10 +219,13 @@ public actor JDWPBackend: DebuggerBackend {
         }
         eventPumpTask?.cancel()
         eventPumpTask = nil
+        logPumpTask?.cancel()
+        logPumpTask = nil
         await transport.stop()
         isConnected = false
         hasExited = false
         currentThreadID = 0
+        selectedFrameIndex = 0
         cachedFrames.removeAll()
         managedBreakpoints.removeAll()
         watches.removeAll()
@@ -327,10 +335,51 @@ public actor JDWPBackend: DebuggerBackend {
 
     public func addBreakpoint(_ spec: BreakpointSpec) async throws -> Breakpoint {
         let loc = spec.location.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Support *0x<bci> bytecode-offset breakpoints from the Disassembly gutter
+        let rawAddr = loc.hasPrefix("*") ? String(loc.dropFirst()) : loc
+        if (loc.hasPrefix("*") || loc.hasPrefix("0x") || loc.hasPrefix("0X")),
+           let addr = Address(hexString: rawAddr) {
+            let frameIdx = (selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count) ? selectedFrameIndex : 0
+            guard frameIdx < cachedFrames.count else {
+                throw BackendError.commandFailed(
+                    command: "addBreakpoint",
+                    message: "Pause in a Java method before toggling a bytecode offset breakpoint"
+                )
+            }
+            let frame = cachedFrames[frameIdx]
+            let reqID = try await setLocationBreakpoint(
+                typeTag: frame.typeTag,
+                classID: frame.classID,
+                methodID: frame.methodID,
+                codeIndex: addr.rawValue,
+                oneShot: false
+            )
+            let lineNum = await resolveLineNumber(classID: frame.classID, methodID: frame.methodID, codeIndex: addr.rawValue)
+            let srcLoc = frame.sourceFile.map { SourceLocation(file: $0, fullPath: $0, line: lineNum ?? (frame.line ?? 1)) }
+            let id = "\(nextBPID)"
+            nextBPID += 1
+            let bp = ManagedBP(
+                id: id,
+                kind: spec.kind == .hardware ? .software : spec.kind,
+                originalLocation: loc,
+                fileQuery: frame.sourceFile ?? frame.className,
+                line: lineNum ?? (frame.line ?? 1),
+                enabled: true,
+                condition: spec.condition,
+                logMessage: spec.logMessage,
+                jdwpRequestID: reqID,
+                resolvedLocation: srcLoc,
+                resolvedAddress: addr
+            )
+            managedBreakpoints.append(bp)
+            return toPublicBreakpoint(bp)
+        }
+
         guard let colon = loc.lastIndex(of: ":"),
               let line = Int(loc[loc.index(after: colon)...])
         else {
-            throw BackendError.commandFailed(command: "addBreakpoint", message: "Expected File.java:line format")
+            throw BackendError.commandFailed(command: "addBreakpoint", message: "Expected File.java:line or *0x<bci> format")
         }
         let filePart = String(loc[..<colon])
         let id = "\(nextBPID)"
@@ -545,7 +594,12 @@ public actor JDWPBackend: DebuggerBackend {
     public func selectThread(id: String) async throws {
         if let tid = UInt64(id) {
             currentThreadID = tid
+            selectedFrameIndex = 0
         }
+    }
+
+    public func selectFrame(index: Int) async throws {
+        selectedFrameIndex = max(0, index)
     }
 
     public func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame] {
@@ -570,6 +624,7 @@ public actor JDWPBackend: DebuggerBackend {
         guard totalFrames > 0, range.lowerBound < totalFrames, range.count > 0 else {
             if range.lowerBound == 0 {
                 cachedFrames = []
+                selectedFrameIndex = 0
             }
             return []
         }
@@ -635,6 +690,9 @@ public actor JDWPBackend: DebuggerBackend {
 
         if range.lowerBound == 0 {
             cachedFrames = newCached
+            if selectedFrameIndex >= newCached.count {
+                selectedFrameIndex = 0
+            }
         }
         return frames
     }
@@ -656,10 +714,79 @@ public actor JDWPBackend: DebuggerBackend {
     // MARK: - Disassembly (JVM Bytecode via Method.Bytecodes)
 
     public func disassemble(range: DisassemblyRange, mode: DisassemblyMode) async throws -> [DisassemblyItem] {
-        guard let frame = cachedFrames.first else { return [] }
+        switch range {
+        case .sourceFile(let path, let line, _):
+            // 1. Prefer an active cached frame whose source matches `path`
+            let orderedFrames: [CachedFrame] = {
+                if selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count {
+                    return [cachedFrames[selectedFrameIndex]] + cachedFrames.enumerated().compactMap { $0.offset == selectedFrameIndex ? nil : $0.element }
+                }
+                return cachedFrames
+            }()
+            for frame in orderedFrames {
+                if let sf = frame.sourceFile, SourceLocation(file: sf, fullPath: sf, line: frame.line ?? 1).matches(filePath: path) {
+                    let items = try await decodeMethodBytecode(
+                        classID: frame.classID,
+                        methodID: frame.methodID,
+                        functionName: "\(frame.className).\(frame.methodName)",
+                        sourceFile: frame.sourceFile,
+                        mode: mode
+                    )
+                    if !items.isEmpty { return items }
+                }
+            }
+            // 2. Otherwise search loaded classes matching `path` and disassemble the method at `line`
+            if let resolved = try? await resolveClassAndMethod(forSourcePath: path, line: line) {
+                return try await decodeMethodBytecode(
+                    classID: resolved.classID,
+                    methodID: resolved.methodID,
+                    functionName: resolved.functionName,
+                    sourceFile: resolved.sourceFile,
+                    mode: mode
+                )
+            }
+            return []
+
+        case .aroundAddress(let addr, _, _), .addressRange(let addr, _):
+            guard !cachedFrames.isEmpty else { return [] }
+            let primaryIdx = (selectedFrameIndex >= 0 && selectedFrameIndex < cachedFrames.count) ? selectedFrameIndex : 0
+            let primary = cachedFrames[primaryIdx]
+            let items = try await decodeMethodBytecode(
+                classID: primary.classID,
+                methodID: primary.methodID,
+                functionName: "\(primary.className).\(primary.methodName)",
+                sourceFile: primary.sourceFile,
+                mode: mode
+            )
+            if !items.isEmpty { return items }
+
+            // If top/selected frame is native (no bytecodes), try matching address or first Java frame in stack
+            for candidate in cachedFrames where candidate.methodID != primary.methodID || candidate.classID != primary.classID {
+                if candidate.codeIndex == addr.rawValue || primaryIdx == 0 {
+                    let fallback = try await decodeMethodBytecode(
+                        classID: candidate.classID,
+                        methodID: candidate.methodID,
+                        functionName: "\(candidate.className).\(candidate.methodName)",
+                        sourceFile: candidate.sourceFile,
+                        mode: mode
+                    )
+                    if !fallback.isEmpty { return fallback }
+                }
+            }
+            return []
+        }
+    }
+
+    private func decodeMethodBytecode(
+        classID: UInt64,
+        methodID: UInt64,
+        functionName: String,
+        sourceFile: String?,
+        mode: DisassemblyMode
+    ) async throws -> [DisassemblyItem] {
         var w = JDWPWriter()
-        w.writeID(frame.classID, size: idSizes.referenceTypeIDSize)
-        w.writeID(frame.methodID, size: idSizes.methodIDSize)
+        w.writeID(classID, size: idSizes.referenceTypeIDSize)
+        w.writeID(methodID, size: idSizes.methodIDSize)
 
         let reply = try await transport.sendCommand(set: 6, command: 3, payload: w.data) // Method.Bytecodes
         if reply.errorCode == 511 || reply.errorCode == 101 || reply.errorCode == 99 {
@@ -667,13 +794,17 @@ public actor JDWPBackend: DebuggerBackend {
             return []
         }
         guard reply.errorCode == 0 else {
-            throw BackendError.commandFailed(command: "JDWP(6,3)", message: "JDWP error \(reply.errorCode)")
+            throw BackendError.commandFailed(
+                command: "Method.Bytecodes (6,3)",
+                message: "JDWP error \(reply.errorCode) (\(JDWPProtocolDescriber.errorName(reply.errorCode)))"
+            )
         }
         var reader = JDWPReader(reply.payload)
         let len = Int(try reader.readInt32())
         let bytes = try reader.readBytes(len)
+        guard !bytes.isEmpty else { return [] }
 
-        let lineTable = await fetchLineTable(classID: frame.classID, methodID: frame.methodID) ?? []
+        let lineTable = await fetchLineTable(classID: classID, methodID: methodID) ?? []
         var lineByBCI: [Int: Int] = [:]
         for entry in lineTable {
             lineByBCI[Int(entry.codeIndex)] = entry.line
@@ -681,8 +812,8 @@ public actor JDWPBackend: DebuggerBackend {
 
         let insns = JVMBytecodeDecoder.decode(
             bytes: bytes,
-            functionName: "\(frame.className).\(frame.methodName)",
-            sourceFile: frame.sourceFile,
+            functionName: functionName,
+            sourceFile: sourceFile,
             lineByBCI: lineByBCI
         )
 
@@ -700,6 +831,57 @@ public actor JDWPBackend: DebuggerBackend {
             items.append(DisassemblyItem(instruction: ins))
         }
         return items
+    }
+
+    private func resolveClassAndMethod(
+        forSourcePath path: String,
+        line: Int
+    ) async throws -> (classID: UInt64, methodID: UInt64, functionName: String, sourceFile: String)? {
+        let baseName = (path as NSString).lastPathComponent
+        let stem = (baseName as NSString).deletingPathExtension
+
+        let reply = try await sendChecked(set: 1, command: 3) // VirtualMachine.AllClasses
+        var reader = JDWPReader(reply.payload)
+        let count = Int(try reader.readInt32())
+
+        var candidates: [(classID: UInt64, sig: String)] = []
+        for _ in 0..<count {
+            _ = try reader.readByte()
+            let cid = try reader.readID(size: idSizes.referenceTypeIDSize)
+            let sig = try reader.readString()
+            _ = try reader.readInt32()
+            classSignatureCache[cid] = sig
+            if Self.isSystemClassSignature(sig) { continue }
+            if sig.contains("/\(stem);") || sig == "L\(stem);" || sig.contains("/\(stem)$") {
+                candidates.append((cid, sig))
+            }
+        }
+
+        for cand in candidates {
+            if let src = await fetchSourceFileName(classID: cand.classID), src != baseName {
+                continue
+            }
+            let pkg = Self.packagePath(fromSignature: cand.sig)
+            let relPath = pkg.isEmpty ? baseName : "\(pkg)/\(baseName)"
+            let className = Self.formatJavaClassName(fromSignature: cand.sig)
+            let methods = await fetchMethods(classID: cand.classID)
+
+            // Prefer the method whose LineTable spans `line`
+            for m in methods {
+                if let table = await fetchLineTable(classID: cand.classID, methodID: m.id), !table.isEmpty {
+                    let minLine = table.map(\.line).min() ?? Int.max
+                    let maxLine = table.map(\.line).max() ?? Int.min
+                    if line >= minLine && line <= maxLine {
+                        return (cand.classID, m.id, "\(className).\(m.name)", relPath)
+                    }
+                }
+            }
+            // Fallback to `main` or first non-init method with line info
+            if let m = methods.first(where: { $0.name == "main" }) ?? methods.first(where: { $0.name != "<init>" }) ?? methods.first {
+                return (cand.classID, m.id, "\(className).\(m.name)", relPath)
+            }
+        }
+        return nil
     }
 
     public func fetchSourceFiles() async throws -> [String] {
@@ -927,17 +1109,17 @@ public actor JDWPBackend: DebuggerBackend {
             let frames = try await fetchStackFrames(threadID: nil, range: 0..<32)
             return frames.map { "#\($0.level) \($0.functionName) (\($0.location?.displayName ?? "bci:\($0.address.rawValue)"))" }.joined(separator: "\n") + "\n"
         case "locals":
-            let locs = try await fetchLocals(threadID: nil, frameIndex: 0)
+            let locs = try await fetchLocals(threadID: nil, frameIndex: selectedFrameIndex)
             return locs.map { "\($0.name): \($0.typeName) = \($0.value)" }.joined(separator: "\n") + "\n"
         case "eval", "p", "print":
-            let res = try await evaluateExpression(arg, frameIndex: 0)
+            let res = try await evaluateExpression(arg, frameIndex: selectedFrameIndex)
             return "\(res.expression) = \(res.value) (\(res.typeName ?? ""))\n"
         case "classes":
             let files = try await fetchSourceFiles()
             let filtered = arg.isEmpty ? files : files.filter { $0.localizedCaseInsensitiveContains(arg) }
             return filtered.prefix(50).joined(separator: "\n") + "\n"
         default:
-            if !trimmed.isEmpty, let res = try? await evaluateExpression(trimmed, frameIndex: 0) {
+            if !trimmed.isEmpty, let res = try? await evaluateExpression(trimmed, frameIndex: selectedFrameIndex) {
                 return "\(res.expression) = \(res.value)\n"
             }
             return "Unknown JDWP command '\(trimmed)'. Type 'help' for available commands.\n"
@@ -1093,13 +1275,23 @@ public actor JDWPBackend: DebuggerBackend {
                 }
                 _ = try? await transport.sendCommand(set: 1, command: 9) // Resume after deferred BP bind
 
+            case 90: // VM_START
+                guard let _ = try? reader.readInt32(), // requestID
+                      let tid = try? reader.readID(size: idSizes.objectIDSize)
+                else { return }
+                if currentThreadID == 0 {
+                    currentThreadID = tid
+                }
+
             case 99: // VM_DEATH
+                guard let _ = try? reader.readInt32() else { break }
                 hasExited = true
                 eventContinuation.yield(.consoleOutput(.log, "[JVM exited]\n"))
                 eventContinuation.yield(.stopped(StopInfo(reason: .exited)))
 
             default:
-                break
+                // Unknown variable-length event payload cannot be skipped safely; stop parsing this composite packet.
+                return
             }
         }
     }

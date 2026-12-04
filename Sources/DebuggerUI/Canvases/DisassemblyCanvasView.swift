@@ -1051,7 +1051,18 @@ final class DisassemblyNSView: NSView {
             divider.stroke()
         }
 
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else {
+            let msg = "No disassembly at current location (continue to a breakpoint or select a frame/source line)" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: NSColor(white: 0.50, alpha: 1.0)
+            ]
+            let size = msg.size(withAttributes: attrs)
+            let drawX = max(gutterTotal + 16, (bounds.width - size.width) / 2)
+            let drawY = max(24, min(bounds.height / 2 - size.height / 2, 120))
+            msg.draw(at: NSPoint(x: drawX, y: drawY), withAttributes: attrs)
+            return
+        }
         let startRow = max(0, Int(floor(dirtyRect.minY / rowHeight)))
         let endRow = min(items.count - 1, Int(ceil(dirtyRect.maxY / rowHeight)))
 

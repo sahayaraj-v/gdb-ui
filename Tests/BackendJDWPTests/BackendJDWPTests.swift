@@ -108,10 +108,17 @@ final class BackendJDWPTests: XCTestCase {
         let desc = JDWPBackend.descriptor
         XCTAssertEqual(desc.id, "jdwp")
         XCTAssertEqual(desc.iconSystemName, "cup.and.saucer")
+        XCTAssertEqual(desc.connectionForm, .jdwpRemote)
+        XCTAssertEqual(desc.defaultConfig.port, 5005)
+        XCTAssertEqual(desc.defaultConfig.architecture, .jvm)
+        XCTAssertFalse(desc.usesNativeBinarySourceRoots)
         XCTAssertFalse(desc.capabilities.contains(.hardwareBreakpoints))
         XCTAssertFalse(desc.capabilities.contains(.monitorCommands))
+        XCTAssertFalse(desc.capabilities.contains(.registers))
+        XCTAssertFalse(desc.capabilities.contains(.memoryRead))
         XCTAssertTrue(desc.capabilities.contains(.mixedDisassembly))
         XCTAssertTrue(desc.capabilities.contains(.rawConsole))
+        XCTAssertTrue(desc.capabilities.contains(.addressBreakpoints))
     }
 
     func testProtocolDescriberForRequestReplyAndEvent() {

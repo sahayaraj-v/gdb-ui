@@ -16,6 +16,16 @@ public struct BackendCapabilities: OptionSet, Sendable, Hashable {
     public static let dynamicArchSwitch    = Self(rawValue: 1 << 9)
     public static let symbolRelocation     = Self(rawValue: 1 << 10)
     public static let reverseExecution     = Self(rawValue: 1 << 11)
+    public static let registers            = Self(rawValue: 1 << 12)
+    public static let memoryRead           = Self(rawValue: 1 << 13)
+    public static let addressBreakpoints   = Self(rawValue: 1 << 14)
+}
+
+public enum ConnectionFormKind: String, Sendable, Equatable {
+    case gdbRemote
+    case lldbLocal
+    case jdwpRemote
+    case mockFixture
 }
 
 public enum DebugEvent: Sendable {
@@ -30,7 +40,7 @@ public enum DebugEvent: Sendable {
     case error(String)
 }
 
-/// Pluggable backend interface implemented by GDB/MI3, Mock, and future LLDB/DAP drivers.
+/// Pluggable backend interface implemented by GDB/MI3, LLDB/DAP, JDWP, and Mock drivers.
 public protocol DebuggerBackend: Actor {
     nonisolated var id: String { get }
     nonisolated var displayName: String { get }
@@ -64,6 +74,7 @@ public protocol DebuggerBackend: Actor {
     // MARK: - Inspection
     func fetchThreads() async throws -> [ThreadInfo]
     func selectThread(id: String) async throws
+    func selectFrame(index: Int) async throws
     func fetchStackFrames(threadID: String?, range: Range<Int>) async throws -> [StackFrame]
     func fetchRegisters(threadID: String?, frameIndex: Int) async throws -> [RegisterValue]
     func writeRegister(name: String, hexValue: String) async throws
@@ -91,6 +102,7 @@ public protocol DebuggerBackend: Actor {
 }
 
 public extension DebuggerBackend {
+    func selectFrame(index: Int) async throws {}
     func fetchVirtualSource(path: String) async -> String? { nil }
     func fetchSourceFiles() async throws -> [String] { [] }
     func setDisassemblySyntax(_ syntax: DisassemblySyntax) async throws {}
@@ -101,6 +113,9 @@ public struct BackendDescriptor: Identifiable, Sendable {
     public let displayName: String
     public let subtitle: String
     public let iconSystemName: String
+    public let connectionForm: ConnectionFormKind
+    public let defaultConfig: TargetConnectionConfig
+    public let usesNativeBinarySourceRoots: Bool
     public let capabilities: BackendCapabilities
     public let factory: @Sendable () -> any DebuggerBackend
 
@@ -109,6 +124,9 @@ public struct BackendDescriptor: Identifiable, Sendable {
         displayName: String,
         subtitle: String,
         iconSystemName: String? = nil,
+        connectionForm: ConnectionFormKind? = nil,
+        defaultConfig: TargetConnectionConfig? = nil,
+        usesNativeBinarySourceRoots: Bool? = nil,
         capabilities: BackendCapabilities,
         factory: @escaping @Sendable () -> any DebuggerBackend
     ) {
@@ -126,6 +144,45 @@ public struct BackendDescriptor: Identifiable, Sendable {
         } else {
             self.iconSystemName = "network"
         }
+
+        if let connectionForm {
+            self.connectionForm = connectionForm
+        } else {
+            switch id {
+            case "mock": self.connectionForm = .mockFixture
+            case "lldb-dap": self.connectionForm = .lldbLocal
+            case "jdwp": self.connectionForm = .jdwpRemote
+            default: self.connectionForm = .gdbRemote
+            }
+        }
+
+        if let defaultConfig {
+            var cfg = defaultConfig
+            cfg.backendID = id
+            self.defaultConfig = cfg
+        } else {
+            var cfg = TargetConnectionConfig(backendID: id)
+            switch id {
+            case "mock":
+                cfg.transport = .mockFixture
+            case "lldb-dap":
+                cfg.transport = .localProcess
+            case "jdwp":
+                cfg.transport = .remoteTCP
+                cfg.port = 5005
+                cfg.architecture = .jvm
+            default:
+                cfg.transport = .remoteTCP
+            }
+            self.defaultConfig = cfg
+        }
+
+        if let usesNativeBinarySourceRoots {
+            self.usesNativeBinarySourceRoots = usesNativeBinarySourceRoots
+        } else {
+            self.usesNativeBinarySourceRoots = (id == "gdb-mi3" || id == "lldb-dap")
+        }
+
         self.capabilities = capabilities
         self.factory = factory
     }
@@ -149,6 +206,12 @@ public final class BackendRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return descriptors
+    }
+
+    public func descriptor(forID id: String) -> BackendDescriptor? {
+        lock.lock()
+        defer { lock.unlock() }
+        return descriptors.first { $0.id == id }
     }
 
     public func makeBackend(id: String) -> (any DebuggerBackend)? {

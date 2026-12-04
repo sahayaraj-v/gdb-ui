@@ -8,7 +8,10 @@ public actor GDBMI3Backend: DebuggerBackend {
     public nonisolated let capabilities: BackendCapabilities = [
         .hardwareBreakpoints,
         .hardwareWatchpoints,
+        .addressBreakpoints,
         .mixedDisassembly,
+        .registers,
+        .memoryRead,
         .memoryWrite,
         .registerWrite,
         .setNextStatement,
@@ -38,10 +41,13 @@ public actor GDBMI3Backend: DebuggerBackend {
             displayName: "GDB/MI3 (Remote / Cross / QEMU)",
             subtitle: "Connect to QEMU stubs, gdbserver, OpenOCD, or SSH GDB via MI3",
             iconSystemName: "network",
+            connectionForm: .gdbRemote,
+            defaultConfig: TargetConnectionConfig(backendID: "gdb-mi3", transport: .remoteTCP, port: 1234, architecture: .aarch64),
+            usesNativeBinarySourceRoots: true,
             capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
-                .memoryWrite, .registerWrite, .setNextStatement, .rawConsole,
-                .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch, .symbolRelocation
+                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
+                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement,
+                .rawConsole, .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch, .symbolRelocation
             ],
             factory: { GDBMI3Backend() }
         )

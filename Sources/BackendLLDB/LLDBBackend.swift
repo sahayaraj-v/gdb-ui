@@ -8,7 +8,10 @@ public actor LLDBBackend: DebuggerBackend {
     public nonisolated let capabilities: BackendCapabilities = [
         .hardwareBreakpoints,
         .hardwareWatchpoints,
+        .addressBreakpoints,
         .mixedDisassembly,
+        .registers,
+        .memoryRead,
         .memoryWrite,
         .registerWrite,
         .setNextStatement,
@@ -59,9 +62,12 @@ public actor LLDBBackend: DebuggerBackend {
             displayName: "LLDB (macOS Mach-O / arm64)",
             subtitle: "Debug local Apple Silicon / Intel macOS Mach-O executables via lldb-dap",
             iconSystemName: "laptopcomputer",
+            connectionForm: .lldbLocal,
+            defaultConfig: TargetConnectionConfig(backendID: "lldb-dap", transport: .localProcess, architecture: .aarch64),
+            usesNativeBinarySourceRoots: true,
             capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
-                .memoryWrite, .registerWrite, .setNextStatement, .rawConsole
+                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
+                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement, .rawConsole
             ],
             factory: { LLDBBackend() }
         )

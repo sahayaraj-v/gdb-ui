@@ -8,7 +8,10 @@ public actor MockBackend: DebuggerBackend {
     public nonisolated let capabilities: BackendCapabilities = [
         .hardwareBreakpoints,
         .hardwareWatchpoints,
+        .addressBreakpoints,
         .mixedDisassembly,
+        .registers,
+        .memoryRead,
         .memoryWrite,
         .registerWrite,
         .setNextStatement,
@@ -37,10 +40,13 @@ public actor MockBackend: DebuggerBackend {
             displayName: "Mock Kernel Debugger",
             subtitle: "Built-in QEMU AArch64 & x86-64 kernel fixtures (instant UI sandbox)",
             iconSystemName: "cpu",
+            connectionForm: .mockFixture,
+            defaultConfig: TargetConnectionConfig(backendID: "mock", transport: .mockFixture, architecture: .aarch64, fixtureID: "aarch64-kernel-boot"),
+            usesNativeBinarySourceRoots: false,
             capabilities: [
-                .hardwareBreakpoints, .hardwareWatchpoints, .mixedDisassembly,
-                .memoryWrite, .registerWrite, .setNextStatement, .rawConsole,
-                .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch
+                .hardwareBreakpoints, .hardwareWatchpoints, .addressBreakpoints, .mixedDisassembly,
+                .registers, .memoryRead, .memoryWrite, .registerWrite, .setNextStatement,
+                .rawConsole, .monitorCommands, .physicalMemoryRead, .dynamicArchSwitch
             ],
             factory: { MockBackend() }
         )

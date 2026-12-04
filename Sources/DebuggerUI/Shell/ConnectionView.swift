@@ -237,7 +237,9 @@ public struct BackendConnectionForm: View {
                     .font(.headline)
 
                 Form {
-                    if config.backendID == "mock" {
+                    let formKind = store.registry.descriptor(forID: config.backendID)?.connectionForm ?? .gdbRemote
+                    switch formKind {
+                    case .mockFixture:
                         Picker("Mock Kernel Fixture", selection: $config.fixtureID) {
                             Text("QEMU AArch64 Kernel (MMU Page Table Setup)").tag("aarch64-kernel-boot")
                             Text("QEMU x86-64 Kernel (Page Fault Handler)").tag("x86_64-kernel-paging")
@@ -246,7 +248,7 @@ public struct BackendConnectionForm: View {
                             config.architecture = (newValue == "x86_64-kernel-paging") ? .x86_64 : .aarch64
                             store.lastTestResult = nil
                         }
-                    } else if config.backendID == "jdwp" {
+                    case .jdwpRemote:
                         HStack {
                             TextField("JVM Host", text: $config.host)
                                 .font(.system(size: 12, design: .monospaced))
@@ -269,7 +271,7 @@ public struct BackendConnectionForm: View {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
-                    } else if config.backendID == "lldb-dap" {
+                    case .lldbLocal:
                         HStack(spacing: 6) {
                             TextField("Mach-O Executable (e.g. /path/to/hello)", text: $config.executablePath)
                                 .font(.system(size: 12, design: .monospaced))
@@ -312,7 +314,7 @@ public struct BackendConnectionForm: View {
                         }
 
                         Toggle("Stop on entry (pause before running)", isOn: $config.stopOnEntry)
-                    } else {
+                    case .gdbRemote:
                         Picker("Transport", selection: $config.transport) {
                             Text("Remote TCP (QEMU / gdbserver)").tag(TargetConnectionConfig.TransportKind.remoteTCP)
                             Text("SSH Remote GDB").tag(TargetConnectionConfig.TransportKind.sshRemote)
