@@ -281,7 +281,7 @@ private actor SourceListDelegatingBackend: DebuggerBackend {
     func createWatch(expression: String, frameIndex: Int) async throws -> VariableNode {
         try await inner.createWatch(expression: expression, frameIndex: frameIndex)
     }
-    func expandVariable(id: String) async throws -> VariableNode {
+    func expandVariable(id: String) async throws -> [VariableNode] {
         try await inner.expandVariable(id: id)
     }
     func updateVariables() async throws -> [VariableDelta] {
